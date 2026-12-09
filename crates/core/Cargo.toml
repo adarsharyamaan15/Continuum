@@ -1,0 +1,16 @@
+[package]
+name = "continuum-core"
+description = "Shared domain types for Continuum: identifiers, task state machine, agent events, quota signals, permissions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

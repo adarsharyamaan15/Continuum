@@ -1,0 +1,655 @@
+//! Commands the window can call. Everything goes through the engine; the
+//! window never touches files or agents directly.
+
+use crate::resolver::ApprovalPrompt;
+use crate::state::{AppState, UiEvent, ViewEvent, ENGINE_EVENT};
+use crate::validate;
+use continuum_agents::{AgentAdapter, Availability};
+use continuum_context::handoff::{guided_handoff_text, HandoffInput};
+use continuum_context::import::read_export;
+use continuum_core::{
+    AcceptanceCriterion, AgentEvent, AgentId, Decision, GrantScope, MemoryNote, ProjectId, Subtask,
+    TaskId, TaskSpec, UserDecision,
+};
+use continuum_orchestrator::TaskOutcome;
+use continuum_storage::{EventSource, ProjectRecord};
+use continuum_workspace::{snapshot, Snapshot};
+use serde::Serialize;
+use serde_json::json;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+use tauri::{Emitter, State};
+
+type CmdResult<T> = Result<T, String>;
+
+fn text<E: Display>(e: E) -> String {
+    e.to_string()
+}
+
+fn preview(body: &str, max_chars: usize) -> String {
+    if body.chars().count() <= max_chars {
+        return body.to_owned();
+    }
+    let cut: String = body.chars().take(max_chars).collect();
+    format!("{}…", cut.trim_end())
+}
+
+// ------------------------------------------------------------------ agents
+
+#[derive(Serialize)]
+pub struct UsageView {
+    window: String,
+    percent: f64,
+    resets_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct AgentStatusView {
+    id: String,
+    name: String,
+    experimental: bool,
+    /// `ready`, `not_installed`, `not_signed_in` or `unavailable`.
+    status: String,
+    detail: String,
+    usage: Vec<UsageView>,
+}
+
+fn status_of(availability: &Availability) -> (String, String) {
+    match availability {
+        Availability::Available => ("ready".into(), "Ready".into()),
+        Availability::NotInstalled => ("not_installed".into(), "Not installed".into()),
+        Availability::NotAuthenticated => ("not_signed_in".into(), "Not signed in".into()),
+        Availability::Unavailable { reason } => ("unavailable".into(), reason.clone()),
+    }
+}
+
+#[tauri::command]
+pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentStatusView>> {
+    let codex_availability = state.codex.availability().await;
+    let usage = if codex_availability == Availability::Available {
+        state
+            .codex
+            .read_usage()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| {
+                Some(UsageView {
+                    window: r.window,
+                    percent: r.used_percent?,
+                    resets_at: r.resets_at,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (status, detail) = status_of(&codex_availability);
+    let codex = AgentStatusView {
+        id: state.codex.id().to_string(),
+        name: "Codex".into(),
+        experimental: false,
+        status,
+        detail,
+        usage,
+    };
+    let (status, detail) = status_of(&state.claude.availability().await);
+    let claude = AgentStatusView {
+        id: state.claude.id().to_string(),
+        name: "Claude Code".into(),
+        experimental: true,
+        status,
+        detail,
+        usage: Vec::new(),
+    };
+    Ok(vec![codex, claude])
+}
+
+// ---------------------------------------------------------------- projects
+
+#[derive(Serialize)]
+pub struct ProjectView {
+    id: String,
+    name: String,
+    root: String,
+    agent: String,
+}
+
+fn project_view(p: &ProjectRecord) -> ProjectView {
+    ProjectView {
+        id: p.id.to_string(),
+        name: p.name.clone(),
+        root: p.root.display().to_string(),
+        agent: p
+            .settings
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_owned(),
+    }
+}
+
+fn save_snapshot(state: &AppState, project: &ProjectId, root: &Path) {
+    if let Ok(snap) = snapshot(root) {
+        if let Ok(value) = serde_json::to_value(&snap) {
+            let _ = state.store.set_project_snapshot(project, &value);
+        }
+    }
+}
+
+fn open_folder(state: &AppState, root: &str) -> CmdResult<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    validate::project_folder(root, home.as_deref(), Some(&state.data_dir))
+}
+
+fn require_project(state: &AppState, project_id: &str) -> CmdResult<ProjectRecord> {
+    state
+        .store
+        .project(&ProjectId::new(project_id))
+        .map_err(|_| "That project no longer exists.".to_owned())
+}
+
+fn create_project_record(state: &AppState, name: &str, root: &str) -> CmdResult<ProjectRecord> {
+    let path = open_folder(state, root)?;
+    let name = validate::text("Project name", name, validate::MAX_NAME_CHARS, false)?;
+    let name = if name.is_empty() {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Project".into())
+    } else {
+        name.trim().to_owned()
+    };
+    let id = state
+        .store
+        .create_named_project(&path, &name)
+        .map_err(text)?;
+    save_snapshot(state, &id, &path);
+    state.store.project(&id).map_err(text)
+}
+
+#[tauri::command]
+pub fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
+    Ok(state
+        .store
+        .list_projects()
+        .map_err(text)?
+        .iter()
+        .map(project_view)
+        .collect())
+}
+
+#[tauri::command]
+pub fn create_project(
+    state: State<'_, AppState>,
+    name: String,
+    root: String,
+) -> CmdResult<ProjectView> {
+    Ok(project_view(&create_project_record(&state, &name, &root)?))
+}
+
+#[tauri::command]
+pub fn set_project_agent(
+    state: State<'_, AppState>,
+    project_id: String,
+    agent: String,
+) -> CmdResult<()> {
+    let agent = validate::agent_choice(&agent)?;
+    let project = require_project(&state, &project_id)?;
+    let id = project.id;
+    let mut settings = project.settings;
+    settings["agent"] = json!(agent);
+    state
+        .store
+        .set_project_settings(&id, &settings)
+        .map_err(text)
+}
+
+#[derive(Serialize)]
+pub struct TaskView {
+    id: String,
+    request: String,
+    state: String,
+    agent: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct MemoryView {
+    id: i64,
+    kind: String,
+    title: String,
+    preview: String,
+    source: String,
+    at: i64,
+    shared: bool,
+}
+
+#[derive(Serialize)]
+pub struct ProjectDetail {
+    project: ProjectView,
+    tasks: Vec<TaskView>,
+    memory: Vec<MemoryView>,
+    events: Vec<UiEvent>,
+    running: bool,
+    approvals: Vec<ApprovalPrompt>,
+}
+
+#[tauri::command]
+pub fn project_detail(state: State<'_, AppState>, project_id: String) -> CmdResult<ProjectDetail> {
+    let id = ProjectId::new(project_id.clone());
+    let project = state.store.project(&id).map_err(text)?;
+    let tasks = state.store.tasks_for_project(&id).map_err(text)?;
+    let mut events = Vec::new();
+    for task in &tasks {
+        for stored in state.store.events(&task.id).map_err(text)? {
+            let body = match stored.source {
+                EventSource::Agent => match serde_json::from_value::<AgentEvent>(stored.payload) {
+                    Ok(event) => ViewEvent::Agent {
+                        agent: stored.agent.unwrap_or_else(|| AgentId::new("agent")),
+                        event,
+                    },
+                    Err(_) => continue,
+                },
+                EventSource::System => ViewEvent::System {
+                    kind: stored.kind,
+                    detail: stored.payload,
+                },
+            };
+            events.push(UiEvent {
+                project_id: project_id.clone(),
+                task_id: task.id.to_string(),
+                body,
+            });
+        }
+    }
+    let memory = state
+        .store
+        .memory(&id)
+        .map_err(text)?
+        .into_iter()
+        .map(|m| MemoryView {
+            id: m.id,
+            preview: preview(&m.body, 280),
+            kind: m.kind,
+            title: m.title,
+            source: m.source,
+            at: m.at,
+            shared: m.shared,
+        })
+        .collect();
+    let running = state
+        .running
+        .lock()
+        .map(|r| r.contains(&id))
+        .unwrap_or(false);
+    Ok(ProjectDetail {
+        project: project_view(&project),
+        tasks: tasks
+            .iter()
+            .map(|t| TaskView {
+                id: t.id.to_string(),
+                request: t.spec.objective.clone(),
+                state: t.state.to_string(),
+                agent: t.current_agent.as_ref().map(ToString::to_string),
+                created_at: t.created_at,
+            })
+            .collect(),
+        memory,
+        events,
+        running,
+        approvals: state
+            .resolver
+            .waiting()
+            .into_iter()
+            .filter(|a| a.project_id == project_id)
+            .collect(),
+    })
+}
+
+// ------------------------------------------------------------------- tasks
+
+fn spawn_run(state: &AppState, project: ProjectId, task: TaskId) -> CmdResult<()> {
+    {
+        let mut running = state.running.lock().map_err(text)?;
+        if !running.insert(project.clone()) {
+            return Err("Continuum is already working on something in this project.".into());
+        }
+    }
+    let orchestrator = state.orchestrator.clone();
+    let store = state.store.clone();
+    let app = state.app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = orchestrator.run_task(&task).await;
+        let (outcome, detail) = match result {
+            Ok(TaskOutcome::Completed) => ("completed".to_owned(), None),
+            Ok(TaskOutcome::Paused { reason }) => ("paused".to_owned(), Some(reason)),
+            Ok(TaskOutcome::Failed { reason }) => ("failed".to_owned(), Some(reason)),
+            Ok(TaskOutcome::Cancelled) => ("cancelled".to_owned(), None),
+            Err(e) => ("error".to_owned(), Some(e.to_string())),
+        };
+        if let Ok(record) = store.project(&project) {
+            if let Ok(snap) = snapshot(&record.root) {
+                if let Ok(value) = serde_json::to_value(&snap) {
+                    let _ = store.set_project_snapshot(&project, &value);
+                }
+            }
+        }
+        use tauri::Manager;
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut running) = state.running.lock() {
+                running.remove(&project);
+            }
+        }
+        let _ = app.emit(
+            ENGINE_EVENT,
+            UiEvent {
+                project_id: project.to_string(),
+                task_id: task.to_string(),
+                body: ViewEvent::TaskFinished { outcome, detail },
+            },
+        );
+    });
+    Ok(())
+}
+
+/// Starts work on a new request. `agent` is `auto`, `codex` or `claude-code`.
+#[tauri::command]
+pub fn send_message(
+    state: State<'_, AppState>,
+    project_id: String,
+    text_input: String,
+    agent: String,
+) -> CmdResult<String> {
+    let request = validate::text(
+        "Your request",
+        &text_input,
+        validate::MAX_REQUEST_CHARS,
+        true,
+    )?;
+    let agent = validate::agent_choice(&agent)?;
+    let project = require_project(&state, &project_id)?.id;
+    let preferred = match agent.as_str() {
+        "auto" => Vec::new(),
+        other => vec![AgentId::new(other)],
+    };
+    let spec = TaskSpec {
+        objective: request.clone(),
+        acceptance_criteria: vec![AcceptanceCriterion::AllSubtasksCompleted],
+        constraints: vec![
+            "Work only inside the project folder.".into(),
+            "Do not repeat work that is already listed as done.".into(),
+        ],
+        subtasks: vec![Subtask {
+            id: "request".into(),
+            title: request,
+            idempotent: true,
+        }],
+        preferred_agents: preferred,
+    };
+    let task = state
+        .orchestrator
+        .submit_task(&project, &spec)
+        .map_err(text)?;
+    spawn_run(&state, project, task.clone())?;
+    Ok(task.to_string())
+}
+
+#[tauri::command]
+pub fn resume_task(state: State<'_, AppState>, task_id: String) -> CmdResult<()> {
+    let task = TaskId::new(task_id);
+    let record = state.store.task(&task).map_err(text)?;
+    spawn_run(&state, record.project_id, task)
+}
+
+#[tauri::command]
+pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> CmdResult<bool> {
+    let task = TaskId::new(task_id);
+    state
+        .store
+        .task(&task)
+        .map_err(|_| "That task no longer exists.".to_owned())?;
+    state.orchestrator.cancel(&task).map_err(text)
+}
+
+#[tauri::command]
+pub fn answer_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    approve: bool,
+    remember: bool,
+) -> CmdResult<bool> {
+    Ok(state.resolver.answer(
+        &request_id,
+        UserDecision {
+            decision: if approve {
+                Decision::Approve
+            } else {
+                Decision::Deny
+            },
+            scope: if remember {
+                GrantScope::Task
+            } else {
+                GrantScope::Once
+            },
+        },
+    ))
+}
+
+// ------------------------------------------------------------------ import
+
+#[derive(Serialize)]
+pub struct ImportPreview {
+    index: usize,
+    source: String,
+    title: String,
+    created: Option<String>,
+    messages: usize,
+}
+
+#[tauri::command]
+pub async fn preview_import(path: String) -> CmdResult<Vec<ImportPreview>> {
+    let path = validate::export_file(&path)?;
+    let conversations = tauri::async_runtime::spawn_blocking(move || read_export(&path))
+        .await
+        .map_err(text)?
+        .map_err(text)?;
+    Ok(conversations
+        .into_iter()
+        .enumerate()
+        .map(|(index, c)| ImportPreview {
+            index,
+            source: c.source.label().to_owned(),
+            title: c.title,
+            created: c.created,
+            messages: c.messages.len(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn import_chats(
+    state: State<'_, AppState>,
+    path: String,
+    indices: Vec<usize>,
+    name: String,
+    root: String,
+    share: bool,
+) -> CmdResult<ProjectView> {
+    let path = validate::export_file(&path)?;
+    let conversations = tauri::async_runtime::spawn_blocking(move || read_export(&path))
+        .await
+        .map_err(text)?
+        .map_err(text)?;
+    let chosen = validate::import_selection(&indices, conversations.len())?;
+    let project = create_project_record(&state, &name, &root)?;
+    for index in chosen {
+        let Some(c) = conversations.get(index) else {
+            continue;
+        };
+        let title = format!("{} chat: {}", c.source.label(), c.title);
+        // Imported text is untrusted third-party data: it is stored as
+        // reference material, and only sent to agents if the user allows it.
+        state
+            .store
+            .add_memory_with_sharing(
+                &project.id,
+                "imported_chat",
+                &title,
+                &c.transcript(),
+                c.source.label(),
+                share,
+            )
+            .map_err(text)?;
+    }
+    Ok(project_view(&project))
+}
+
+#[tauri::command]
+pub fn add_note(state: State<'_, AppState>, project_id: String, note: String) -> CmdResult<()> {
+    require_project(&state, &project_id)?;
+    let note = validate::text("The note", &note, validate::MAX_NOTE_CHARS, true)?;
+    let note = note.as_str();
+    let title: String = note
+        .lines()
+        .next()
+        .unwrap_or(note)
+        .chars()
+        .take(80)
+        .collect();
+    state
+        .store
+        .add_memory(&ProjectId::new(project_id), "note", &title, note, "you")
+        .map(|_| ())
+        .map_err(text)
+}
+
+#[tauri::command]
+pub fn delete_memory(
+    state: State<'_, AppState>,
+    project_id: String,
+    memory_id: i64,
+) -> CmdResult<bool> {
+    let project = require_project(&state, &project_id)?;
+    state
+        .store
+        .delete_memory(&project.id, memory_id)
+        .map_err(text)
+}
+
+/// Whether a memory entry may be sent to agents (imported chats can be kept
+/// private so they never leave this Mac).
+#[tauri::command]
+pub fn set_memory_shared(
+    state: State<'_, AppState>,
+    project_id: String,
+    memory_id: i64,
+    shared: bool,
+) -> CmdResult<bool> {
+    let project = require_project(&state, &project_id)?;
+    state
+        .store
+        .set_memory_shared(&project.id, memory_id, shared)
+        .map_err(text)
+}
+
+// ---------------------------------------------------------- guided handoff
+
+#[tauri::command]
+pub fn handoff_text(state: State<'_, AppState>, project_id: String) -> CmdResult<String> {
+    let id = ProjectId::new(project_id);
+    let project = state.store.project(&id).map_err(text)?;
+    let tasks = state.store.tasks_for_project(&id).map_err(text)?;
+    let recent: Vec<(String, String)> = tasks
+        .iter()
+        .rev()
+        .take(8)
+        .map(|t| (t.spec.objective.clone(), t.state.to_string()))
+        .collect();
+    let mut changed: Vec<String> = Vec::new();
+    for task in tasks.iter().rev().take(5) {
+        for e in state.store.events(&task.id).map_err(text)? {
+            if e.kind == "file_written" {
+                if let Some(path) = e.payload.get("path").and_then(|p| p.as_str()) {
+                    if !changed.iter().any(|c| c == path) {
+                        changed.push(path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    changed.truncate(40);
+    let memory: Vec<MemoryNote> = state
+        .store
+        .memory(&id)
+        .map_err(text)?
+        .into_iter()
+        .filter(|m| m.shared)
+        .take(6)
+        .map(|m| MemoryNote {
+            kind: m.kind,
+            title: m.title,
+            body: continuum_context::trim(&m.body, 3_000),
+        })
+        .collect();
+    Ok(guided_handoff_text(&HandoffInput {
+        project_name: &project.name,
+        folder: &project.root.display().to_string(),
+        recent_requests: &recent,
+        memory: &memory,
+        changed_files: &changed,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct SyncResult {
+    changed: Vec<String>,
+    deleted: Vec<String>,
+}
+
+/// Records changes made outside Continuum (e.g. while working in the Claude
+/// app) so the next agent knows about them.
+#[tauri::command]
+pub fn sync_external_changes(
+    state: State<'_, AppState>,
+    project_id: String,
+    note: String,
+) -> CmdResult<SyncResult> {
+    let project = require_project(&state, &project_id)?;
+    let id = project.id.clone();
+    let note = validate::text("The note", &note, validate::MAX_NOTE_CHARS, false)?;
+    let before: Snapshot = state
+        .store
+        .project_snapshot(&id)
+        .map_err(text)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let now = snapshot(&project.root).map_err(text)?;
+    let diff = before.diff(&now);
+    let changed: Vec<String> = diff.changed.iter().map(|(p, _)| p.clone()).collect();
+    let deleted = diff.deleted.clone();
+    if changed.is_empty() && deleted.is_empty() && note.trim().is_empty() {
+        return Ok(SyncResult { changed, deleted });
+    }
+    let mut body = String::new();
+    if !note.trim().is_empty() {
+        body.push_str(&format!("What the user said happened: {}\n\n", note.trim()));
+    }
+    if !changed.is_empty() {
+        body.push_str(&format!("Files added or changed: {}\n", changed.join(", ")));
+    }
+    if !deleted.is_empty() {
+        body.push_str(&format!("Files deleted: {}\n", deleted.join(", ")));
+    }
+    state
+        .store
+        .add_memory(
+            &id,
+            "external_changes",
+            "Work done outside Continuum",
+            &body,
+            "you",
+        )
+        .map_err(text)?;
+    save_snapshot(&state, &id, &project.root);
+    Ok(SyncResult { changed, deleted })
+}

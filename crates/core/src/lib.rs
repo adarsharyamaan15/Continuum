@@ -1,0 +1,26 @@
+//! Shared domain types for Continuum.
+//!
+//! This crate has no I/O. It defines the vocabulary every other crate speaks:
+//! identifiers, the task state machine, the normalized agent event protocol,
+//! quota telemetry signals, permission types and the context package handed to
+//! an incoming agent.
+
+pub mod capability;
+pub mod clock;
+pub mod context;
+pub mod event;
+pub mod ids;
+pub mod permission;
+pub mod quota;
+pub mod redact;
+pub mod task;
+
+pub use clock::{Clock, ManualClock, Millis, SystemClock};
+pub use context::{ContextPackage, MemoryNote};
+pub use event::{AgentEvent, ControlSignal, ExecutionSafety, StopReason};
+pub use ids::{generate_id, AgentId, ApprovalId, CheckpointId, ProjectId, SubtaskId, TaskId};
+pub use permission::{ActionClass, ApprovalRequest, Decision, GrantScope, UserDecision};
+pub use quota::{
+    Provenance, QuotaSignal, TelemetryCapability, TelemetrySource, UsageWindowReading,
+};
+pub use task::{AcceptanceCriterion, Subtask, TaskSpec, TaskState};

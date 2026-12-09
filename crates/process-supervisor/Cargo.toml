@@ -1,0 +1,22 @@
+[package]
+name = "continuum-supervisor"
+description = "Process supervision for agent executions: process groups, descendant tracking, graceful-then-forced termination, verified shutdown, crash-orphan reaping."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+continuum-core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+continuum-workspace.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

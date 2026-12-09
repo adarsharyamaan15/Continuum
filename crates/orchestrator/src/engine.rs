@@ -1,0 +1,1646 @@
+//! Task lifecycle, handoff and recovery.
+
+use crate::permissions;
+use crate::resolver::ApprovalResolver;
+use continuum_agents::process::workspace_quiet;
+use continuum_agents::{AgentAdapter, AgentRegistry, AgentRun, Availability, ExecutionRequest};
+use continuum_checkpoint::{
+    self as checkpoint, BuildInput, Checkpoint, CheckpointReason, ObservedEvent, ValidationReport,
+};
+use continuum_core::{
+    generate_id, AcceptanceCriterion, ActionClass, AgentEvent, AgentId, ApprovalId,
+    ApprovalRequest, CheckpointId, Clock, ContextPackage, ControlSignal, Decision, ExecutionSafety,
+    GrantScope, MemoryNote, ProjectId, QuotaSignal, StopReason, Subtask, SubtaskId, TaskId,
+    TaskSpec, TaskState, TelemetrySource,
+};
+use continuum_quota::{QuotaAssessment, QuotaConfig, QuotaEngine};
+use continuum_storage::{EventSource, Store, StoreError, TaskRecord};
+use continuum_supervisor::{reap_orphaned_group, ProcessIdentity, TerminationPolicy};
+use continuum_workspace::{Workspace, WorkspaceError};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct OrchestratorConfig {
+    pub quota: QuotaConfig,
+    /// Upper bound on agent switches per task. Prevents infinite switching.
+    pub max_handoffs_per_task: u32,
+    /// How long an agent gets to reach a safe boundary after a graceful-stop
+    /// request before it is terminated.
+    pub stop_timeout: Duration,
+    pub cancel_timeout: Duration,
+    /// How long an adapter gets, after its run ends, to shut down every
+    /// process it started and verify the workspace is quiet. If it doesn't
+    /// confirm in time, the execution is treated as unsafe.
+    pub termination_timeout: Duration,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            quota: QuotaConfig::default(),
+            max_handoffs_per_task: 4,
+            stop_timeout: Duration::from_secs(30),
+            cancel_timeout: Duration::from_secs(10),
+            termination_timeout: Duration::from_secs(45),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OrchestratorError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("task {0} is already being executed")]
+    AlreadyRunning(TaskId),
+    #[error("invalid task: {0}")]
+    InvalidTask(String),
+    #[error("internal lock poisoned")]
+    Poisoned,
+}
+
+pub type Result<T> = std::result::Result<T, OrchestratorError>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskOutcome {
+    Completed,
+    Paused { reason: String },
+    Failed { reason: String },
+    Cancelled,
+}
+
+/// Live notifications for a UI or a log. Everything here is also persisted.
+#[derive(Clone, Debug)]
+pub enum OrchestratorEvent {
+    StateChanged {
+        task: TaskId,
+        from: TaskState,
+        to: TaskState,
+        reason: String,
+    },
+    Agent {
+        task: TaskId,
+        agent: AgentId,
+        simulated: bool,
+        event: AgentEvent,
+    },
+    System {
+        task: TaskId,
+        kind: String,
+        detail: Value,
+    },
+    CheckpointSaved {
+        task: TaskId,
+        checkpoint: CheckpointId,
+        reason: String,
+        valid: bool,
+    },
+}
+
+enum Supervision {
+    Completed,
+    GracefulStop { trigger: String },
+    Interrupted { cause: String, exclude: bool },
+    Cancelled,
+    Blocked { reason: String },
+}
+
+#[derive(Serialize)]
+struct CandidateReport {
+    agent: AgentId,
+    verdict: String,
+}
+
+struct Selection {
+    chosen: Option<Arc<dyn AgentAdapter>>,
+    report: Vec<CandidateReport>,
+}
+
+impl Selection {
+    fn summary(&self) -> String {
+        self.report
+            .iter()
+            .map(|c| format!("{}: {}", c.agent, c.verdict))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+struct RunnerClaim {
+    store: Arc<Store>,
+    task: TaskId,
+    runner: String,
+}
+
+impl Drop for RunnerClaim {
+    fn drop(&mut self) {
+        let _ = self.store.release_runner(&self.task, &self.runner);
+    }
+}
+
+pub struct Orchestrator {
+    instance_id: String,
+    store: Arc<Store>,
+    registry: AgentRegistry,
+    clock: Arc<dyn Clock>,
+    resolver: Arc<dyn ApprovalResolver>,
+    config: OrchestratorConfig,
+    quota: Mutex<QuotaEngine>,
+    workspaces: Mutex<HashMap<ProjectId, Arc<Workspace>>>,
+    cancels: Mutex<HashMap<TaskId, watch::Sender<bool>>>,
+    bus: broadcast::Sender<OrchestratorEvent>,
+}
+
+impl Orchestrator {
+    pub fn new(
+        store: Arc<Store>,
+        registry: AgentRegistry,
+        clock: Arc<dyn Clock>,
+        resolver: Arc<dyn ApprovalResolver>,
+        config: OrchestratorConfig,
+    ) -> Result<Self> {
+        // Rebuild quota knowledge from persisted signals so a restart does not
+        // forget that an agent is out of allowance.
+        let mut quota = QuotaEngine::new(config.quota.clone());
+        for record in store.quota_signals()? {
+            if let Ok(signal) = serde_json::from_value::<QuotaSignal>(record.signal) {
+                quota.observe(&record.agent, &signal);
+            }
+        }
+        let (bus, _) = broadcast::channel(4096);
+        Ok(Self {
+            instance_id: generate_id("runner"),
+            store,
+            registry,
+            clock,
+            resolver,
+            config,
+            quota: Mutex::new(quota),
+            workspaces: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+            bus,
+        })
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<OrchestratorEvent> {
+        self.bus.subscribe()
+    }
+
+    pub fn quota_assessment(&self, agent: &AgentId) -> QuotaAssessment {
+        let now = self.clock.now_ms();
+        self.quota
+            .lock()
+            .map(|q| q.assess(agent, now))
+            .unwrap_or(QuotaAssessment::Unknown)
+    }
+
+    pub fn create_project(&self, root: &Path) -> Result<ProjectId> {
+        let root = root.canonicalize().map_err(WorkspaceError::from)?;
+        if !root.is_dir() {
+            return Err(WorkspaceError::NotADirectory(root.display().to_string()).into());
+        }
+        Ok(self.store.create_project(&root)?)
+    }
+
+    pub fn submit_task(&self, project: &ProjectId, spec: &TaskSpec) -> Result<TaskId> {
+        spec.validate().map_err(OrchestratorError::InvalidTask)?;
+        self.store.project_root(project)?;
+        Ok(self.store.create_task(project, spec)?)
+    }
+
+    /// Requests cancellation. A running task stops at the agent's next
+    /// opportunity; an idle task is cancelled immediately.
+    pub fn cancel(&self, task_id: &TaskId) -> Result<bool> {
+        if let Some(tx) = self
+            .cancels
+            .lock()
+            .map_err(|_| OrchestratorError::Poisoned)?
+            .get(task_id)
+        {
+            let _ = tx.send(true);
+            return Ok(true);
+        }
+        let mut state = self.store.task(task_id)?.state;
+        if state.can_transition_to(TaskState::Cancelled) {
+            self.advance(
+                task_id,
+                &mut state,
+                TaskState::Cancelled,
+                "cancelled by user",
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Call once at startup. Any task left in an in-flight state belonged to a
+    /// process that no longer exists: mark it interrupted so `run_task` can
+    /// recover it from the event log and the workspace.
+    pub async fn recover_after_restart(&self) -> Result<Vec<TaskId>> {
+        let cleared = self.store.clear_foreign_runner_claims(&self.instance_id)?;
+        let in_flight: Vec<TaskState> = TaskState::ALL
+            .into_iter()
+            .filter(|s| s.is_in_flight())
+            .collect();
+        for id in self.store.tasks_in_states(&in_flight)? {
+            let mut state = self.store.task(&id)?.state;
+            let previous = state;
+            self.advance(
+                &id,
+                &mut state,
+                TaskState::Interrupted,
+                format!("application restarted while task was {previous}"),
+            )?;
+            self.system_event(
+                &id,
+                "restart_detected",
+                json!({ "previous_state": previous, "stale_runner_claims_cleared": cleared }),
+            )?;
+        }
+        // Agent processes from before the crash may still be running. Find
+        // and stop them now rather than waiting for the user to resume.
+        let interrupted = self.store.tasks_in_states(&[TaskState::Interrupted])?;
+        let mut seen_projects = HashSet::new();
+        for id in &interrupted {
+            let task = self.store.task(id)?;
+            if !seen_projects.insert(task.project_id.clone()) {
+                continue;
+            }
+            let ws = self.workspace_for(&task)?;
+            if let ExecutionSafety::Unsafe { reason } =
+                self.ensure_environment_safe(&task, &ws).await?
+            {
+                ws.quarantine(&reason)?;
+                self.system_event(id, "execution_unsafe", json!({ "reason": reason }))?;
+            }
+        }
+        Ok(interrupted)
+    }
+
+    /// Re-verifies that no process recorded for this project is still
+    /// running (stopping any that are) and, if anything was in doubt, that
+    /// the workspace is quiet. Clears a quarantine only when safe.
+    async fn ensure_environment_safe(
+        &self,
+        task: &TaskRecord,
+        ws: &Arc<Workspace>,
+    ) -> Result<ExecutionSafety> {
+        let mut verdict = ExecutionSafety::Safe;
+        let mut checked = Vec::new();
+        for other in self.store.tasks_for_project(&task.project_id)? {
+            // Never touch processes of a run that is live right now.
+            if other.id != task.id && other.runner.is_some() {
+                continue;
+            }
+            let events = self.store.events(&other.id)?;
+            let released_up_to = events
+                .iter()
+                .filter(|e| e.source == EventSource::System && e.kind == "execution_released")
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0);
+            let mut unresolved = false;
+            for e in events
+                .iter()
+                .filter(|e| e.kind == "process_started" && e.seq > released_up_to)
+            {
+                let identity: ProcessIdentity = match serde_json::from_value(e.payload.clone()) {
+                    Ok(identity) => identity,
+                    Err(_) => {
+                        verdict = verdict.and(ExecutionSafety::Unsafe {
+                            reason: "an agent process record could not be read".into(),
+                        });
+                        continue;
+                    }
+                };
+                unresolved = true;
+                verdict =
+                    verdict.and(reap_orphaned_group(&identity, TerminationPolicy::default()).await);
+            }
+            if unresolved {
+                checked.push(other.id.clone());
+            }
+        }
+        let quarantined = ws.quarantined()?.is_some();
+        if quarantined || !checked.is_empty() {
+            verdict = verdict.and(workspace_quiet(ws.root()).await);
+        }
+        if verdict.is_safe() && (quarantined || !checked.is_empty()) {
+            for id in &checked {
+                self.system_event(
+                    id,
+                    "execution_released",
+                    json!({ "how": "re-verified before starting" }),
+                )?;
+            }
+            ws.clear_quarantine()?;
+        }
+        Ok(verdict)
+    }
+
+    /// Pauses a task because its execution environment is not confirmed
+    /// safe. All progress is kept; the user can resume after checking.
+    fn halt_unsafe(
+        &self,
+        task_id: &TaskId,
+        state: &mut TaskState,
+        reason: &str,
+    ) -> Result<TaskOutcome> {
+        let message = format!(
+            "Stopped for safety: {reason}. Make sure no agent is still working in this folder, then resume."
+        );
+        self.system_event(task_id, "execution_unsafe", json!({ "reason": reason }))?;
+        loop {
+            let next = match *state {
+                TaskState::Queued => TaskState::Preparing,
+                TaskState::Interrupted => TaskState::Recovering,
+                TaskState::Running
+                | TaskState::HandoffPreparing
+                | TaskState::AwaitingApproval
+                | TaskState::Verifying => TaskState::Interrupted,
+                TaskState::Preparing
+                | TaskState::Resuming
+                | TaskState::Checkpointing
+                | TaskState::Recovering => TaskState::Paused,
+                TaskState::Paused
+                | TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled => break,
+            };
+            self.advance(task_id, state, next, message.clone())?;
+        }
+        Ok(TaskOutcome::Paused { reason: message })
+    }
+
+    /// Executes a task until it completes, fails, pauses or is cancelled.
+    /// Safe to call again on a paused or interrupted task: it resumes from
+    /// the recorded state and never repeats completed subtasks.
+    pub async fn run_task(&self, task_id: &TaskId) -> Result<TaskOutcome> {
+        if !self.store.claim_runner(task_id, &self.instance_id)? {
+            return Err(OrchestratorError::AlreadyRunning(task_id.clone()));
+        }
+        let _claim = RunnerClaim {
+            store: Arc::clone(&self.store),
+            task: task_id.clone(),
+            runner: self.instance_id.clone(),
+        };
+        let (tx, rx) = watch::channel(false);
+        self.cancels
+            .lock()
+            .map_err(|_| OrchestratorError::Poisoned)?
+            .insert(task_id.clone(), tx);
+        let result = self.drive(task_id, rx).await;
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.remove(task_id);
+        }
+        result
+    }
+
+    // ------------------------------------------------------------------ core
+
+    async fn drive(
+        &self,
+        task_id: &TaskId,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<TaskOutcome> {
+        let task = self.store.task(task_id)?;
+        let ws = self.workspace_for(&task)?;
+        let mut state = task.state;
+        if state.is_terminal() {
+            return Ok(terminal_outcome(state));
+        }
+        // Before any agent starts: make sure nothing from an earlier
+        // execution (this task or another in the same project, including
+        // before an app crash) is still running or writing.
+        if let ExecutionSafety::Unsafe { reason } = self.ensure_environment_safe(&task, &ws).await?
+        {
+            ws.quarantine(&reason)?;
+            return self.halt_unsafe(task_id, &mut state, &reason);
+        }
+
+        match state {
+            s if s.is_terminal() => return Ok(terminal_outcome(s)),
+            TaskState::Queued => self.advance(
+                task_id,
+                &mut state,
+                TaskState::Preparing,
+                "execution started",
+            )?,
+            TaskState::Paused => self.advance(
+                task_id,
+                &mut state,
+                TaskState::Resuming,
+                "resuming paused task",
+            )?,
+            TaskState::Interrupted => {
+                let previous_state = self.state_before_interruption(task_id)?;
+                let reason = CheckpointReason::CrashRecovery { previous_state };
+                if let Some(outcome) = self.recover(task_id, &ws, &mut state, reason).await? {
+                    return Ok(outcome);
+                }
+            }
+            other => {
+                self.advance(
+                    task_id,
+                    &mut state,
+                    TaskState::Interrupted,
+                    format!("found in state {other} with no active runner"),
+                )?;
+                let reason = CheckpointReason::CrashRecovery {
+                    previous_state: other,
+                };
+                if let Some(outcome) = self.recover(task_id, &ws, &mut state, reason).await? {
+                    return Ok(outcome);
+                }
+            }
+        }
+
+        let mut excluded: HashSet<AgentId> = HashSet::new();
+        loop {
+            if *cancel.borrow() {
+                return self.finish_cancelled(task_id, &ws, &mut state);
+            }
+            let task = self.store.task(task_id)?;
+            let pending = self.pending_subtasks(&task)?;
+            if pending.is_empty() {
+                return self.verify(task_id, &ws, &mut state);
+            }
+
+            let selection = self.select_agent(&excluded, None, false, &task).await;
+            self.system_event(
+                task_id,
+                "agent_selection",
+                json!({
+                    "chosen": selection.chosen.as_ref().map(|a| a.id().clone()),
+                    "considered": &selection.report,
+                }),
+            )?;
+            let Some(adapter) = selection.chosen.clone() else {
+                let detail = format!("no eligible agent ({})", selection.summary());
+                self.save_checkpoint(
+                    &task,
+                    &ws,
+                    state,
+                    CheckpointReason::NoEligibleAgent {
+                        detail: detail.clone(),
+                    },
+                    false,
+                )?;
+                self.advance(task_id, &mut state, TaskState::Paused, detail.clone())?;
+                return Ok(TaskOutcome::Paused { reason: detail });
+            };
+
+            let agent_id = adapter.id().clone();
+            let context = self.context_for(&task, &ws, state)?;
+            let lease = ws.acquire(&agent_id)?;
+            let writer = ws.writer(lease.clone());
+            self.store.set_current_agent(task_id, Some(&agent_id))?;
+            self.advance(
+                task_id,
+                &mut state,
+                TaskState::Running,
+                format!(
+                    "{} assigned (workspace lease epoch {})",
+                    adapter.descriptor().display_name,
+                    lease.epoch
+                ),
+            )?;
+            let request = ExecutionRequest {
+                task_id: task_id.clone(),
+                context,
+                pending_subtasks: pending,
+                writer,
+            };
+
+            let run = match adapter.start(request).await {
+                Ok(run) => run,
+                Err(e) => {
+                    ws.revoke()?;
+                    excluded.insert(agent_id.clone());
+                    let cause = format!("{agent_id} failed to start: {e}");
+                    self.advance(task_id, &mut state, TaskState::Interrupted, cause.clone())?;
+                    let reason = CheckpointReason::ReactiveFailover { cause };
+                    if let Some(outcome) = self.recover(task_id, &ws, &mut state, reason).await? {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+            };
+
+            let (outcome, safety) = self
+                .supervise(
+                    &task,
+                    &ws,
+                    &adapter,
+                    run,
+                    &mut state,
+                    &mut cancel,
+                    &excluded,
+                )
+                .await?;
+            // Invariant: no other agent may start until the outgoing
+            // execution environment is confirmed safe. If it isn't, the
+            // workspace is quarantined and the task pauses.
+            if let ExecutionSafety::Unsafe { reason } = safety {
+                ws.quarantine(&reason)?;
+                ws.revoke()?;
+                return self.halt_unsafe(task_id, &mut state, &reason);
+            }
+            // Confirmed safe. Revoking bumps the fencing epoch so any handle
+            // the outgoing agent kept is useless.
+            ws.revoke()?;
+
+            match outcome {
+                Supervision::Completed => {
+                    if state == TaskState::HandoffPreparing {
+                        self.advance(
+                            task_id,
+                            &mut state,
+                            TaskState::Checkpointing,
+                            "agent finished before reaching the handoff boundary",
+                        )?;
+                    }
+                    return self.verify(task_id, &ws, &mut state);
+                }
+                Supervision::GracefulStop { trigger } => {
+                    self.advance(
+                        task_id,
+                        &mut state,
+                        TaskState::Checkpointing,
+                        format!("{agent_id} stopped at a safe boundary"),
+                    )?;
+                    let task = self.store.task(task_id)?;
+                    let (cp, report) = self.save_checkpoint(
+                        &task,
+                        &ws,
+                        state,
+                        CheckpointReason::ProactiveHandoff {
+                            trigger: trigger.clone(),
+                        },
+                        false,
+                    )?;
+                    if !report.is_valid() {
+                        return self.pause_invalid(task_id, &mut state, &report);
+                    }
+                    if cp.pending_subtasks.is_empty() {
+                        return self.verify(task_id, &ws, &mut state);
+                    }
+                    if let Some(outcome) = self.count_handoff(task_id, &mut state)? {
+                        return Ok(outcome);
+                    }
+                    self.system_event(
+                        task_id,
+                        "handoff",
+                        json!({
+                            "kind": "proactive",
+                            "from": agent_id,
+                            "why": trigger,
+                            "checkpoint": cp.checkpoint_id,
+                        }),
+                    )?;
+                    self.advance(
+                        task_id,
+                        &mut state,
+                        TaskState::Resuming,
+                        format!("handing off from {agent_id}: {trigger}"),
+                    )?;
+                }
+                Supervision::Interrupted { cause, exclude } => {
+                    if exclude {
+                        excluded.insert(agent_id.clone());
+                    }
+                    self.advance(task_id, &mut state, TaskState::Interrupted, cause.clone())?;
+                    self.system_event(
+                        task_id,
+                        "handoff",
+                        json!({ "kind": "reactive", "from": agent_id, "why": cause }),
+                    )?;
+                    let reason = CheckpointReason::ReactiveFailover { cause };
+                    if let Some(outcome) = self.recover(task_id, &ws, &mut state, reason).await? {
+                        return Ok(outcome);
+                    }
+                    if let Some(outcome) = self.count_handoff(task_id, &mut state)? {
+                        return Ok(outcome);
+                    }
+                }
+                Supervision::Cancelled => return self.finish_cancelled(task_id, &ws, &mut state),
+                Supervision::Blocked { reason } => {
+                    let task = self.store.task(task_id)?;
+                    self.save_checkpoint(
+                        &task,
+                        &ws,
+                        state,
+                        CheckpointReason::Blocked {
+                            reason: reason.clone(),
+                        },
+                        false,
+                    )?;
+                    self.advance(task_id, &mut state, TaskState::Paused, reason.clone())?;
+                    return Ok(TaskOutcome::Paused { reason });
+                }
+            }
+        }
+    }
+
+    /// Streams one agent run, reacting to its events until it stops.
+    #[allow(clippy::too_many_arguments)]
+    async fn supervise(
+        &self,
+        task: &TaskRecord,
+        ws: &Arc<Workspace>,
+        adapter: &Arc<dyn AgentAdapter>,
+        run: AgentRun,
+        state: &mut TaskState,
+        cancel: &mut watch::Receiver<bool>,
+        excluded: &HashSet<AgentId>,
+    ) -> Result<(Supervision, ExecutionSafety)> {
+        let AgentRun {
+            mut events,
+            control,
+            mut completion,
+        } = run;
+        let agent_id = adapter.id().clone();
+        let simulated = adapter.descriptor().simulated;
+        let mut handoff: Option<(String, Instant)> = None;
+        let mut cancel_deadline: Option<Instant> = None;
+        let mut cancel_closed = false;
+        let mut force_terminate = false;
+        let far_future = Instant::now() + Duration::from_secs(60 * 60 * 24 * 365);
+
+        let result = loop {
+            let stop_deadline = handoff.as_ref().map_or(far_future, |(_, d)| *d);
+            let cancel_by = cancel_deadline.unwrap_or(far_future);
+            tokio::select! {
+                changed = cancel.changed(), if cancel_deadline.is_none() && !cancel_closed => {
+                    match changed {
+                        Err(_) => cancel_closed = true,
+                        Ok(()) => {
+                            if *cancel.borrow() {
+                                let _ = control.send(ControlSignal::Cancel).await;
+                                cancel_deadline = Some(Instant::now() + self.config.cancel_timeout);
+                                self.system_event(&task.id, "cancel_requested", json!({ "agent": agent_id }))?;
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(stop_deadline), if handoff.is_some() => {
+                    force_terminate = true;
+                    let cause = format!(
+                        "{agent_id} did not stop within {}ms of a graceful-stop request and was terminated",
+                        self.config.stop_timeout.as_millis()
+                    );
+                    self.system_event(&task.id, "graceful_stop_timeout", json!({ "agent": agent_id }))?;
+                    break Supervision::Interrupted { cause, exclude: true };
+                }
+                _ = tokio::time::sleep_until(cancel_by), if cancel_deadline.is_some() => {
+                    force_terminate = true;
+                    break Supervision::Cancelled;
+                }
+                event = events.recv() => {
+                    let Some(event) = event else {
+                        break if cancel_deadline.is_some() {
+                            Supervision::Cancelled
+                        } else {
+                            Supervision::Interrupted {
+                                cause: format!("{agent_id} exited without reporting why"),
+                                exclude: true,
+                            }
+                        };
+                    };
+                    self.record_agent_event(&task.id, &agent_id, simulated, &event)?;
+                    match event {
+                        AgentEvent::SubtaskCompleted { subtask } => {
+                            if !self.store.record_subtask_completion(&task.id, &subtask, &agent_id)? {
+                                self.system_event(
+                                    &task.id,
+                                    "duplicate_completion_ignored",
+                                    json!({ "agent": agent_id, "subtask": subtask }),
+                                )?;
+                            }
+                        }
+                        AgentEvent::Quota { signal } => {
+                            self.store.record_quota_signal(&agent_id, &serde_json::to_value(&signal)?, simulated)?;
+                            self.observe_quota(&agent_id, &signal);
+                            let reply = self
+                                .on_quota_signal(task, ws, &agent_id, state, &mut handoff, cancel_deadline.is_some(), excluded)
+                                .await?;
+                            let _ = control.send(reply).await;
+                        }
+                        AgentEvent::ApprovalRequested { request } => {
+                            let resume_to = *state;
+                            match self.handle_approval(task, &agent_id, &request, state, cancel).await? {
+                                Some(decision) => {
+                                    if *state == TaskState::AwaitingApproval {
+                                        self.advance(&task.id, state, resume_to, "approval resolved")?;
+                                    }
+                                    let _ = control
+                                        .send(ControlSignal::ApprovalDecision { id: request.id.clone(), decision })
+                                        .await;
+                                }
+                                None => {
+                                    let _ = control.send(ControlSignal::Cancel).await;
+                                    cancel_deadline = Some(Instant::now() + self.config.cancel_timeout);
+                                }
+                            }
+                        }
+                        AgentEvent::Stopped { reason } => {
+                            break self.classify_stop(&agent_id, simulated, reason, &handoff, cancel_deadline.is_some());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        // Confirm the agent is no longer running before anyone else gets the
+        // workspace. Closing the channels tells a well-behaved agent to exit.
+        drop(control);
+        drop(events);
+        // The adapter now shuts down every process it started and verifies
+        // the workspace is quiet. Only its verdict decides whether anyone
+        // else may touch the workspace; a timeout or failure is unsafe.
+        let safety =
+            match tokio::time::timeout(self.config.termination_timeout, &mut completion).await {
+                Ok(Ok(verdict)) => verdict,
+                Ok(Err(e)) => ExecutionSafety::Unsafe {
+                    reason: format!("the {agent_id} adapter failed while shutting down: {e}"),
+                },
+                Err(_) => {
+                    completion.abort();
+                    let _ = (&mut completion).await;
+                    ExecutionSafety::Unsafe {
+                        reason: format!(
+                            "{agent_id} did not confirm shutdown within {}s",
+                            self.config.termination_timeout.as_secs()
+                        ),
+                    }
+                }
+            };
+        if force_terminate {
+            self.system_event(&task.id, "agent_terminated", json!({ "agent": agent_id }))?;
+        }
+        if safety.is_safe() {
+            self.system_event(&task.id, "execution_released", json!({ "agent": agent_id }))?;
+        }
+        Ok((result, safety))
+    }
+
+    fn classify_stop(
+        &self,
+        agent: &AgentId,
+        simulated: bool,
+        reason: StopReason,
+        handoff: &Option<(String, Instant)>,
+        cancelling: bool,
+    ) -> Supervision {
+        if cancelling && reason != StopReason::Completed {
+            return Supervision::Cancelled;
+        }
+        match reason {
+            StopReason::Completed => Supervision::Completed,
+            StopReason::GracefulStop => match handoff {
+                Some((trigger, _)) => Supervision::GracefulStop {
+                    trigger: trigger.clone(),
+                },
+                None => Supervision::Interrupted {
+                    cause: format!("{agent} stopped without being asked to"),
+                    exclude: false,
+                },
+            },
+            StopReason::UsageLimitReached { window, resets_at } => {
+                // Some providers only report the refusal as a stop reason.
+                if !matches!(
+                    self.quota_assessment(agent),
+                    QuotaAssessment::Exhausted { .. }
+                ) {
+                    let source = if simulated {
+                        TelemetrySource::Mock
+                    } else {
+                        TelemetrySource::Provider
+                    };
+                    self.observe_quota(
+                        agent,
+                        &QuotaSignal::LimitReached {
+                            window: window.clone(),
+                            resets_at,
+                            source,
+                            observed_at: self.clock.now_ms(),
+                        },
+                    );
+                }
+                let window = window.map(|w| format!(" ({w} window)")).unwrap_or_default();
+                Supervision::Interrupted {
+                    cause: format!(
+                        "{agent} reached a usage limit{window} without prior warning; failing over"
+                    ),
+                    exclude: false,
+                }
+            }
+            StopReason::Cancelled => Supervision::Cancelled,
+            StopReason::Crashed { message } => Supervision::Interrupted {
+                cause: format!("{agent} crashed: {message}"),
+                exclude: true,
+            },
+            StopReason::Blocked { reason } => Supervision::Blocked { reason },
+        }
+    }
+
+    /// Decides how to answer a quota signal: keep going, or prepare a handoff.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_quota_signal(
+        &self,
+        task: &TaskRecord,
+        ws: &Arc<Workspace>,
+        agent: &AgentId,
+        state: &mut TaskState,
+        handoff: &mut Option<(String, Instant)>,
+        cancelling: bool,
+        excluded: &HashSet<AgentId>,
+    ) -> Result<ControlSignal> {
+        if handoff.is_some() || cancelling {
+            return Ok(ControlSignal::Ack);
+        }
+        let QuotaAssessment::ApproachingLimit { window, basis } = self.quota_assessment(agent)
+        else {
+            return Ok(ControlSignal::Ack);
+        };
+        let trigger = basis.describe(&window);
+        // Only switch to an agent that is in better shape. Without one,
+        // switching would just move the problem (and invite ping-pong).
+        let replacement = self.select_agent(excluded, Some(agent), true, task).await;
+        let Some(candidate) = replacement.chosen.as_ref() else {
+            self.system_event(
+                &task.id,
+                "handoff_deferred",
+                json!({
+                    "agent": agent,
+                    "why": trigger,
+                    "detail": format!("no healthier agent available ({})", replacement.summary()),
+                }),
+            )?;
+            return Ok(ControlSignal::Ack);
+        };
+        self.advance(
+            &task.id,
+            state,
+            TaskState::HandoffPreparing,
+            format!("{trigger}; preparing handoff to {}", candidate.id()),
+        )?;
+        self.save_checkpoint(
+            task,
+            ws,
+            *state,
+            CheckpointReason::ProactiveHandoffPreliminary {
+                trigger: trigger.clone(),
+            },
+            true,
+        )?;
+        self.system_event(
+            &task.id,
+            "handoff_preparing",
+            json!({ "from": agent, "candidate": candidate.id(), "why": trigger }),
+        )?;
+        *handoff = Some((trigger, Instant::now() + self.config.stop_timeout));
+        Ok(ControlSignal::RequestGracefulStop)
+    }
+
+    async fn handle_approval(
+        &self,
+        task: &TaskRecord,
+        agent: &AgentId,
+        request: &ApprovalRequest,
+        state: &mut TaskState,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Decision>> {
+        if let Some(decision) = self.standing_decision(task, agent, request)? {
+            return Ok(Some(decision));
+        }
+        self.advance(
+            &task.id,
+            state,
+            TaskState::AwaitingApproval,
+            format!("{agent} asks to {}", request.action.describe()),
+        )?;
+        let user = tokio::select! {
+            decision = self.resolver.resolve(&task.id, request) => Some(decision),
+            _ = wait_for_cancel(cancel) => None,
+        };
+        let Some(user) = user else {
+            return Ok(None);
+        };
+        self.record_user_decision(task, Some(agent), request, user.decision, user.scope)?;
+        Ok(Some(user.decision))
+    }
+
+    /// Applies an earlier task-scoped decision, if there is one.
+    fn standing_decision(
+        &self,
+        task: &TaskRecord,
+        agent: &AgentId,
+        request: &ApprovalRequest,
+    ) -> Result<Option<Decision>> {
+        let records = self.store.approvals(&task.id)?;
+        let Some(decision) = permissions::standing_decision(&records, &request.action) else {
+            return Ok(None);
+        };
+        self.store.record_approval(
+            &task.id,
+            &request.id,
+            &serde_json::to_value(&request.action)?,
+            &request.action.key(),
+            decision,
+            GrantScope::Once,
+            "grant",
+            Some(agent),
+        )?;
+        self.system_event(
+            &task.id,
+            "approval_auto_resolved",
+            json!({
+                "agent": agent,
+                "request_id": request.id,
+                "action": request.action.describe(),
+                "decision": decision,
+                "why": "the user already decided this for the whole task",
+            }),
+        )?;
+        Ok(Some(decision))
+    }
+
+    fn record_user_decision(
+        &self,
+        task: &TaskRecord,
+        agent: Option<&AgentId>,
+        request: &ApprovalRequest,
+        decision: Decision,
+        scope: GrantScope,
+    ) -> Result<()> {
+        self.store.record_approval(
+            &task.id,
+            &request.id,
+            &serde_json::to_value(&request.action)?,
+            &request.action.key(),
+            decision,
+            scope,
+            "user",
+            agent,
+        )?;
+        self.system_event(
+            &task.id,
+            "approval_resolved",
+            json!({
+                "agent": agent,
+                "request_id": request.id,
+                "action": request.action.describe(),
+                "decision": decision,
+                "scope": scope,
+            }),
+        )
+    }
+
+    /// Reconciles state after an interruption and decides whether the task can
+    /// resume. Returns `Some(outcome)` if the task must stop here.
+    async fn recover(
+        &self,
+        task_id: &TaskId,
+        ws: &Arc<Workspace>,
+        state: &mut TaskState,
+        reason: CheckpointReason,
+    ) -> Result<Option<TaskOutcome>> {
+        self.advance(
+            task_id,
+            state,
+            TaskState::Recovering,
+            "reconciling workspace with recorded events",
+        )?;
+        if let Some(holder) = ws.revoke()? {
+            self.system_event(task_id, "lease_revoked", json!({ "agent": holder }))?;
+        }
+        self.advance(
+            task_id,
+            state,
+            TaskState::Checkpointing,
+            "building recovery checkpoint",
+        )?;
+        let task = self.store.task(task_id)?;
+        let (cp, report) = self.save_checkpoint(&task, ws, *state, reason, false)?;
+        if !report.is_valid() {
+            return self.pause_invalid(task_id, state, &report).map(Some);
+        }
+        if let Some(interrupted) = &cp.interrupted_subtask {
+            let idempotent = task
+                .spec
+                .subtask(interrupted)
+                .map_or(true, |s| s.idempotent);
+            if !idempotent {
+                let request = ApprovalRequest {
+                    id: ApprovalId::new(generate_id("appr")),
+                    action: ActionClass::RetryNonIdempotentSubtask {
+                        subtask: interrupted.clone(),
+                    },
+                    rationale: "the subtask was interrupted part-way and may have external effects"
+                        .into(),
+                };
+                let decision = match self.standing_decision_without_agent(&task, &request)? {
+                    Some(d) => d,
+                    None => {
+                        let user = self.resolver.resolve(task_id, &request).await;
+                        self.record_user_decision(
+                            &task,
+                            None,
+                            &request,
+                            user.decision,
+                            user.scope,
+                        )?;
+                        user.decision
+                    }
+                };
+                if decision == Decision::Deny {
+                    let reason =
+                        format!("retry of interrupted subtask `{interrupted}` was not approved");
+                    self.advance(task_id, state, TaskState::Paused, reason.clone())?;
+                    return Ok(Some(TaskOutcome::Paused { reason }));
+                }
+            }
+        }
+        if cp.pending_subtasks.is_empty() {
+            return self.verify(task_id, ws, state).map(Some);
+        }
+        self.advance(
+            task_id,
+            state,
+            TaskState::Resuming,
+            format!("resuming from checkpoint {}", cp.checkpoint_id),
+        )?;
+        Ok(None)
+    }
+
+    fn standing_decision_without_agent(
+        &self,
+        task: &TaskRecord,
+        request: &ApprovalRequest,
+    ) -> Result<Option<Decision>> {
+        let records = self.store.approvals(&task.id)?;
+        Ok(permissions::standing_decision(&records, &request.action))
+    }
+
+    fn count_handoff(
+        &self,
+        task_id: &TaskId,
+        state: &mut TaskState,
+    ) -> Result<Option<TaskOutcome>> {
+        let count = self.store.increment_handoff_count(task_id)?;
+        if count > self.config.max_handoffs_per_task {
+            let reason = format!(
+                "handoff limit reached ({} switches); pausing to avoid endless switching",
+                self.config.max_handoffs_per_task
+            );
+            self.advance(task_id, state, TaskState::Paused, reason.clone())?;
+            return Ok(Some(TaskOutcome::Paused { reason }));
+        }
+        Ok(None)
+    }
+
+    fn pause_invalid(
+        &self,
+        task_id: &TaskId,
+        state: &mut TaskState,
+        report: &ValidationReport,
+    ) -> Result<TaskOutcome> {
+        let errors: Vec<String> = report.errors().map(|i| i.message.clone()).collect();
+        let reason = format!(
+            "checkpoint validation failed, not handing off: {}",
+            errors.join("; ")
+        );
+        self.advance(task_id, state, TaskState::Paused, reason.clone())?;
+        Ok(TaskOutcome::Paused { reason })
+    }
+
+    fn finish_cancelled(
+        &self,
+        task_id: &TaskId,
+        ws: &Arc<Workspace>,
+        state: &mut TaskState,
+    ) -> Result<TaskOutcome> {
+        ws.revoke()?;
+        let task = self.store.task(task_id)?;
+        self.save_checkpoint(&task, ws, *state, CheckpointReason::Cancellation, false)?;
+        self.advance(task_id, state, TaskState::Cancelled, "cancelled by user")?;
+        Ok(TaskOutcome::Cancelled)
+    }
+
+    fn verify(
+        &self,
+        task_id: &TaskId,
+        ws: &Arc<Workspace>,
+        state: &mut TaskState,
+    ) -> Result<TaskOutcome> {
+        self.advance(
+            task_id,
+            state,
+            TaskState::Verifying,
+            "checking acceptance criteria",
+        )?;
+        let task = self.store.task(task_id)?;
+        let completed: HashSet<SubtaskId> = self
+            .store
+            .completed_subtasks(task_id)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        let mut results = Vec::new();
+        for criterion in &task.spec.acceptance_criteria {
+            let passed = match criterion {
+                AcceptanceCriterion::FileExists { path } => ws.hash_file(path)?.is_some(),
+                AcceptanceCriterion::FileContains { path, needle } => ws
+                    .read_to_string(path)?
+                    .is_some_and(|text| text.contains(needle.as_str())),
+                AcceptanceCriterion::AllSubtasksCompleted => {
+                    task.spec.subtasks.iter().all(|s| completed.contains(&s.id))
+                }
+            };
+            results.push((criterion.clone(), passed));
+        }
+        self.system_event(
+            task_id,
+            "verification",
+            json!(results
+                .iter()
+                .map(|(c, ok)| json!({ "criterion": c, "passed": ok }))
+                .collect::<Vec<_>>()),
+        )?;
+        self.save_checkpoint(&task, ws, *state, CheckpointReason::Completion, false)?;
+        let failed: Vec<String> = results
+            .iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(c, _)| format!("{c:?}"))
+            .collect();
+        if failed.is_empty() {
+            self.record_task_summary(&task)?;
+            self.advance(
+                task_id,
+                state,
+                TaskState::Completed,
+                "all acceptance criteria passed",
+            )?;
+            Ok(TaskOutcome::Completed)
+        } else {
+            let reason = format!("acceptance criteria not met: {}", failed.join(", "));
+            self.advance(task_id, state, TaskState::Failed, reason.clone())?;
+            Ok(TaskOutcome::Failed { reason })
+        }
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    async fn select_agent(
+        &self,
+        excluded: &HashSet<AgentId>,
+        current: Option<&AgentId>,
+        healthy_only: bool,
+        task: &TaskRecord,
+    ) -> Selection {
+        let preferred = &task.spec.preferred_agents;
+        let requirements = self.security_requirements(task);
+        let workspace = task.project_root.as_path();
+        // The agent whose work is being handed over, if any: a replacement
+        // must not have weaker guarantees than it (unless allowed).
+        let outgoing = match current.or(task.current_agent.as_ref()) {
+            Some(id) if !requirements.allow_weaker_handoff => match self.registry.get(id) {
+                Some(adapter) => {
+                    let assurance = adapter.assurance(workspace).await;
+                    Some((
+                        id.clone(),
+                        adapter.descriptor().capabilities.clone(),
+                        assurance,
+                    ))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let mut report = Vec::new();
+        let mut chosen: Option<Arc<dyn AgentAdapter>> = None;
+        let mut fallback: Option<Arc<dyn AgentAdapter>> = None;
+        // The user's preference comes first; registry order breaks ties.
+        let mut ordered: Vec<&Arc<dyn AgentAdapter>> = self.registry.iter().collect();
+        ordered.sort_by_key(|a| {
+            preferred
+                .iter()
+                .position(|p| p == a.id())
+                .unwrap_or(usize::MAX)
+        });
+        for adapter in ordered {
+            let id = adapter.id();
+            let verdict = if Some(id) == current {
+                "current agent".to_owned()
+            } else if excluded.contains(id) {
+                "excluded after failing earlier in this run".to_owned()
+            } else {
+                match adapter.availability().await {
+                    Availability::Available => {
+                        let capabilities = &adapter.descriptor().capabilities;
+                        let assurance = adapter.assurance(workspace).await;
+                        let mut eligibility = continuum_core::capability::evaluate(
+                            capabilities,
+                            &assurance,
+                            &requirements,
+                        );
+                        if let Some((outgoing_id, oc, oa)) = &outgoing {
+                            if outgoing_id != id {
+                                for weakening in continuum_core::capability::weakenings(
+                                    (oc, oa),
+                                    (capabilities, &assurance),
+                                ) {
+                                    eligibility
+                                    .blockers
+                                    .push(format!("handing over from {outgoing_id} would weaken guarantees: {weakening}"));
+                                }
+                            }
+                        }
+                        if !eligibility.is_eligible() {
+                            format!("not eligible: {}", eligibility.blockers.join("; "))
+                        } else {
+                            let verdict = match self.quota_assessment(id) {
+                                QuotaAssessment::Exhausted {
+                                    eligible_at,
+                                    reset_time_confirmed,
+                                    ..
+                                } => format!(
+                                    "usage limit reached; eligible again at {eligible_at} ({})",
+                                    if reset_time_confirmed {
+                                        "provider-reported reset"
+                                    } else {
+                                        "cooldown policy: provider gave no reset time"
+                                    }
+                                ),
+                                QuotaAssessment::ApproachingLimit { window, basis } => {
+                                    if !healthy_only && fallback.is_none() {
+                                        fallback = Some(Arc::clone(adapter));
+                                    }
+                                    format!("near limit: {}", basis.describe(&window))
+                                }
+                                assessment @ (QuotaAssessment::Healthy
+                                | QuotaAssessment::Unknown) => {
+                                    let telemetry = if assessment == QuotaAssessment::Healthy {
+                                        "confirmed telemetry below threshold"
+                                    } else {
+                                        "no usage telemetry"
+                                    };
+                                    if chosen.is_none() {
+                                        chosen = Some(Arc::clone(adapter));
+                                        format!("selected ({telemetry})")
+                                    } else {
+                                        format!("eligible, lower preference ({telemetry})")
+                                    }
+                                }
+                            };
+                            if eligibility.warnings.is_empty() {
+                                verdict
+                            } else {
+                                format!("{verdict}; note: {}", eligibility.warnings.join("; "))
+                            }
+                        }
+                    }
+                    other => other.describe(),
+                }
+            };
+            report.push(CandidateReport {
+                agent: id.clone(),
+                verdict,
+            });
+        }
+        if chosen.is_none() {
+            if let Some(last_resort) = fallback {
+                if let Some(entry) = report.iter_mut().find(|r| &r.agent == last_resort.id()) {
+                    entry.verdict = format!("selected as last resort; {}", entry.verdict);
+                }
+                chosen = Some(last_resort);
+            }
+        }
+        Selection { chosen, report }
+    }
+
+    /// The project's security requirements (settings key `security`), with
+    /// safe defaults for anything not set.
+    fn security_requirements(
+        &self,
+        task: &TaskRecord,
+    ) -> continuum_core::capability::SecurityRequirements {
+        self.store
+            .project(&task.project_id)
+            .ok()
+            .and_then(|p| p.settings.get("security").cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn pending_subtasks(&self, task: &TaskRecord) -> Result<Vec<Subtask>> {
+        let completed: HashSet<SubtaskId> = self
+            .store
+            .completed_subtasks(&task.id)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        Ok(task
+            .spec
+            .subtasks
+            .iter()
+            .filter(|s| !completed.contains(&s.id))
+            .cloned()
+            .collect())
+    }
+
+    fn state_before_interruption(&self, task_id: &TaskId) -> Result<TaskState> {
+        Ok(self
+            .store
+            .transitions(task_id)?
+            .into_iter()
+            .rev()
+            .find(|t| t.to == TaskState::Interrupted)
+            .and_then(|t| t.from)
+            .unwrap_or(TaskState::Interrupted))
+    }
+
+    fn workspace_for(&self, task: &TaskRecord) -> Result<Arc<Workspace>> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|_| OrchestratorError::Poisoned)?;
+        if let Some(ws) = map.get(&task.project_id) {
+            return Ok(Arc::clone(ws));
+        }
+        let ws = Workspace::open(&task.project_root)?;
+        map.insert(task.project_id.clone(), Arc::clone(&ws));
+        Ok(ws)
+    }
+
+    fn observe_quota(&self, agent: &AgentId, signal: &QuotaSignal) {
+        if let Ok(mut quota) = self.quota.lock() {
+            quota.observe(agent, signal);
+        }
+    }
+
+    fn advance(
+        &self,
+        task_id: &TaskId,
+        state: &mut TaskState,
+        to: TaskState,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        let reason = reason.into();
+        self.store.transition(task_id, *state, to, &reason)?;
+        let _ = self.bus.send(OrchestratorEvent::StateChanged {
+            task: task_id.clone(),
+            from: *state,
+            to,
+            reason,
+        });
+        *state = to;
+        Ok(())
+    }
+
+    fn system_event(&self, task_id: &TaskId, kind: &str, mut detail: Value) -> Result<()> {
+        continuum_core::redact::redact_json(&mut detail);
+        self.store
+            .append_event(task_id, EventSource::System, None, kind, &detail, false)?;
+        let _ = self.bus.send(OrchestratorEvent::System {
+            task: task_id.clone(),
+            kind: kind.to_owned(),
+            detail,
+        });
+        Ok(())
+    }
+
+    fn record_agent_event(
+        &self,
+        task_id: &TaskId,
+        agent: &AgentId,
+        simulated: bool,
+        event: &AgentEvent,
+    ) -> Result<()> {
+        // Secrets are removed before the event is stored or shown anywhere.
+        let mut value = serde_json::to_value(event)?;
+        continuum_core::redact::redact_json(&mut value);
+        self.store.append_event(
+            task_id,
+            EventSource::Agent,
+            Some(agent),
+            event.kind(),
+            &value,
+            simulated,
+        )?;
+        let shown: AgentEvent = serde_json::from_value(value).unwrap_or_else(|_| event.clone());
+        let _ = self.bus.send(OrchestratorEvent::Agent {
+            task: task_id.clone(),
+            agent: agent.clone(),
+            simulated,
+            event: shown,
+        });
+        Ok(())
+    }
+
+    fn observed_events(&self, task_id: &TaskId) -> Result<Vec<ObservedEvent>> {
+        let mut out = Vec::new();
+        for stored in self.store.events(task_id)? {
+            if stored.source != EventSource::Agent {
+                continue;
+            }
+            out.push(ObservedEvent {
+                seq: stored.seq,
+                agent: stored.agent,
+                simulated: stored.simulated,
+                event: serde_json::from_value(stored.payload)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn build_checkpoint(
+        &self,
+        task: &TaskRecord,
+        ws: &Workspace,
+        status: TaskState,
+        reason: CheckpointReason,
+    ) -> Result<Checkpoint> {
+        let events = self.observed_events(&task.id)?;
+        let records = self.store.approvals(&task.id)?;
+        let resolved: HashSet<ApprovalId> = records.iter().map(|r| r.request_id.clone()).collect();
+        let current = self.store.task(&task.id)?;
+        Ok(checkpoint::build(BuildInput {
+            checkpoint_id: CheckpointId::new(generate_id("cp")),
+            project_id: task.project_id.clone(),
+            task_id: task.id.clone(),
+            spec: &task.spec,
+            status,
+            reason,
+            events: &events,
+            grants: permissions::grants(&records),
+            resolved_approvals: resolved,
+            workspace: ws,
+            previous_agent: current.current_agent,
+            now: self.clock.now_ms(),
+        }))
+    }
+
+    fn save_checkpoint(
+        &self,
+        task: &TaskRecord,
+        ws: &Workspace,
+        status: TaskState,
+        reason: CheckpointReason,
+        preliminary: bool,
+    ) -> Result<(Checkpoint, ValidationReport)> {
+        let cp = self.build_checkpoint(task, ws, status, reason)?;
+        let report = if preliminary {
+            ValidationReport::preliminary()
+        } else {
+            checkpoint::validate(&cp, &task.spec, ws)
+        };
+        self.store.save_checkpoint(
+            &task.id,
+            &cp.checkpoint_id,
+            cp.reason.label(),
+            &serde_json::to_value(&cp)?,
+            &checkpoint::digest(&cp),
+            report.is_valid(),
+            &serde_json::to_value(&report)?,
+        )?;
+        let _ = self.bus.send(OrchestratorEvent::CheckpointSaved {
+            task: task.id.clone(),
+            checkpoint: cp.checkpoint_id.clone(),
+            reason: cp.reason.label().to_owned(),
+            valid: report.is_valid(),
+        });
+        Ok((cp, report))
+    }
+
+    fn context_for(
+        &self,
+        task: &TaskRecord,
+        ws: &Workspace,
+        status: TaskState,
+    ) -> Result<ContextPackage> {
+        let cp = self.build_checkpoint(task, ws, status, CheckpointReason::ContextSnapshot)?;
+        let mut package = checkpoint::context_package(&cp);
+        package.project_memory = self.memory_for(task)?;
+        Ok(package)
+    }
+
+    /// The most relevant project memory for this task: full-text matches on
+    /// the objective plus the latest task summaries. Only entries the user
+    /// shares with agents, within a fixed size budget, so imported
+    /// transcripts are never forwarded wholesale.
+    fn memory_for(&self, task: &TaskRecord) -> Result<Vec<MemoryNote>> {
+        const MAX_NOTES: usize = 8;
+        const MAX_NOTE_CHARS: usize = 4_000;
+        const MAX_TOTAL_CHARS: usize = 16_000;
+        let relevant =
+            self.store
+                .search_shared_memory(&task.project_id, &task.spec.objective, 6)?;
+        let recent = self
+            .store
+            .memory(&task.project_id)?
+            .into_iter()
+            .filter(|m| m.kind == "task_summary" && m.shared)
+            .take(3);
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        let mut total = 0;
+        for record in relevant.into_iter().chain(recent) {
+            if notes.len() >= MAX_NOTES || total >= MAX_TOTAL_CHARS {
+                break;
+            }
+            if seen.insert(record.id) {
+                let budget = MAX_NOTE_CHARS.min(MAX_TOTAL_CHARS - total);
+                let body = continuum_context::trim(&record.body, budget);
+                total += body.chars().count();
+                notes.push(MemoryNote {
+                    kind: record.kind,
+                    title: record.title,
+                    body,
+                });
+            }
+        }
+        Ok(notes)
+    }
+
+    /// Saves what a finished task did to project memory, so the next agent
+    /// (or the user, via a guided handoff) knows about it.
+    fn record_task_summary(&self, task: &TaskRecord) -> Result<()> {
+        let events = self.observed_events(&task.id)?;
+        let last_message = events.iter().rev().find_map(|e| match &e.event {
+            AgentEvent::Message { text } => Some(text.clone()),
+            _ => None,
+        });
+        let files: BTreeSet<String> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                AgentEvent::FileWritten { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut agents: Vec<String> = Vec::new();
+        for (_, agent) in self.store.completed_subtasks(&task.id)? {
+            if !agents.contains(&agent.to_string()) {
+                agents.push(agent.to_string());
+            }
+        }
+        let files_text = if files.is_empty() {
+            "none".to_owned()
+        } else {
+            files.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        let body = format!(
+            "Request: {}\nDone by: {}\nFiles changed: {}\n\nAgent's final notes:\n{}",
+            task.spec.objective,
+            agents.join(", "),
+            files_text,
+            last_message.unwrap_or_else(|| "(none)".into())
+        );
+        let title: String = task.spec.objective.chars().take(80).collect();
+        self.store.add_memory(
+            &task.project_id,
+            "task_summary",
+            &title,
+            &body,
+            &agents.join(","),
+        )?;
+        Ok(())
+    }
+}
+
+fn terminal_outcome(state: TaskState) -> TaskOutcome {
+    match state {
+        TaskState::Completed => TaskOutcome::Completed,
+        TaskState::Cancelled => TaskOutcome::Cancelled,
+        _ => TaskOutcome::Failed {
+            reason: "task had already failed".into(),
+        },
+    }
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}

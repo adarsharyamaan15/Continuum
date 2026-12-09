@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/storage",
+    "crates/workspace-manager",
+    "crates/quota-engine",
+    "crates/checkpoint-engine",
+    "crates/context-engine",
+    "crates/process-supervisor",
+    "crates/agent-adapters",
+    "crates/orchestrator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+continuum-core = { path = "crates/core" }
+continuum-storage = { path = "crates/storage" }
+continuum-workspace = { path = "crates/workspace-manager" }
+continuum-quota = { path = "crates/quota-engine" }
+continuum-checkpoint = { path = "crates/checkpoint-engine" }
+continuum-agents = { path = "crates/agent-adapters" }
+continuum-context = { path = "crates/context-engine" }
+continuum-supervisor = { path = "crates/process-supervisor" }
+
+async-trait = "0.1"
+regex = "1"
+nix = { version = "0.32", default-features = false, features = ["signal", "process"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

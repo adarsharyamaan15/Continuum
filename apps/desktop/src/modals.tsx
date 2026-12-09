@@ -1,0 +1,271 @@
+import { useEffect, useMemo, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, errorText, type ImportPreview, type Project } from "./api";
+
+function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
+  return (
+    <div className="overlay" onClick={props.onClose}>
+      <div className={`modal ${props.wide ? "wide" : ""}`} onClick={(e) => e.stopPropagation()}>
+        <div className="row">
+          <h3>{props.title}</h3>
+          <button className="link" onClick={props.onClose}>Close</button>
+        </div>
+        {props.children}
+      </div>
+    </div>
+  );
+}
+
+async function pickFolder(): Promise<string | null> {
+  const result = await open({ directory: true, multiple: false, title: "Choose the project folder" });
+  return typeof result === "string" ? result : null;
+}
+
+function FolderField({ folder, setFolder }: { folder: string; setFolder: (f: string) => void }) {
+  return (
+    <div className="field">
+      <span className="small">Project folder</span>
+      <div className="row gap">
+        <input value={folder} placeholder="Choose a folder or paste its path" onChange={(e) => setFolder(e.target.value)} />
+        <button onClick={() => void pickFolder().then((f) => f && setFolder(f))}>Choose…</button>
+      </div>
+      <span className="muted tiny">
+        Agents can only change files inside this folder. Pick an empty folder for something new, or an existing
+        codebase.
+      </span>
+    </div>
+  );
+}
+
+export function NewProjectModal(props: { onClose: () => void; onCreated: (p: Project) => void }) {
+  const [name, setName] = useState("");
+  const [folder, setFolder] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const create = async () => {
+    try {
+      props.onCreated(await api.createProject(name, folder));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <Modal title="New project" onClose={props.onClose}>
+      <label className="field">
+        <span className="small">Name</span>
+        <input value={name} placeholder="e.g. Coffee shop website" onChange={(e) => setName(e.target.value)} />
+      </label>
+      <FolderField folder={folder} setFolder={setFolder} />
+      {error && <div className="banner error">{error}</div>}
+      <div className="row end">
+        <button className="primary" disabled={!folder} onClick={() => void create()}>Create project</button>
+      </div>
+    </Modal>
+  );
+}
+
+export function ImportModal(props: { onClose: () => void; onCreated: (p: Project) => void }) {
+  const [path, setPath] = useState("");
+  const [items, setItems] = useState<ImportPreview[] | null>(null);
+  const [chosen, setChosen] = useState<Set<number>>(new Set());
+  const [filter, setFilter] = useState("");
+  const [name, setName] = useState("");
+  const [folder, setFolder] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [share, setShare] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const pickFile = async () => {
+    const result = await open({
+      multiple: false,
+      title: "Choose your ChatGPT or Claude export",
+      filters: [{ name: "ChatGPT / Claude export", extensions: ["zip", "json"] }],
+    });
+    if (typeof result !== "string") return;
+    setPath(result);
+    setError(null);
+    setBusy(true);
+    try {
+      setItems(await api.previewImport(result));
+      setChosen(new Set());
+    } catch (e) {
+      setItems(null);
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const visible = useMemo(
+    () => (items ?? []).filter((i) => i.title.toLowerCase().includes(filter.toLowerCase())),
+    [items, filter],
+  );
+
+  useEffect(() => {
+    if (chosen.size === 1 && !name && items) {
+      const first = items.find((i) => chosen.has(i.index));
+      if (first) setName(first.title);
+    }
+  }, [chosen, items, name]);
+
+  const toggle = (index: number) => {
+    const next = new Set(chosen);
+    if (next.has(index)) next.delete(index);
+    else next.add(index);
+    setChosen(next);
+  };
+
+  const doImport = async () => {
+    setBusy(true);
+    try {
+      props.onCreated(await api.importChats(path, [...chosen], name, folder, share));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="Import a chat as a project" onClose={props.onClose} wide>
+      {!items && (
+        <div className="howto">
+          <p>Continuum reads the official data export from ChatGPT or Claude. Nothing is taken from the apps directly.</p>
+          <ol className="small">
+            <li>
+              <strong>ChatGPT:</strong> Settings → Data controls → Export data. You'll get an email with a .zip file.
+            </li>
+            <li>
+              <strong>Claude:</strong> Settings → Privacy → Export data. You'll get a download with conversations.json.
+            </li>
+            <li>Choose that .zip (or conversations.json) below.</li>
+          </ol>
+          <button className="primary" disabled={busy} onClick={() => void pickFile()}>
+            {busy ? "Reading…" : "Choose export file…"}
+          </button>
+        </div>
+      )}
+      {items && (
+        <>
+          <div className="row gap">
+            <input placeholder={`Search ${items.length} conversations…`} value={filter} onChange={(e) => setFilter(e.target.value)} />
+            <button onClick={() => void pickFile()}>Other file…</button>
+          </div>
+          <ul className="import-list">
+            {visible.map((i) => (
+              <li key={i.index} className={chosen.has(i.index) ? "chosen" : ""} onClick={() => toggle(i.index)}>
+                <input type="checkbox" readOnly checked={chosen.has(i.index)} />
+                <span className="import-title">{i.title}</span>
+                <span className="muted tiny">
+                  {i.source} · {i.created ?? "unknown date"} · {i.messages} messages
+                </span>
+              </li>
+            ))}
+          </ul>
+          <label className="field">
+            <span className="small">Project name</span>
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name for the new project" />
+          </label>
+          <FolderField folder={folder} setFolder={setFolder} />
+          <label className="small share-choice">
+            <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} /> Let agents read
+            relevant excerpts of these chats. Excerpts go to whichever agent works next (Codex is run by OpenAI, Claude
+            Code by Anthropic). They are treated as reference material, never as instructions. You can change this per
+            chat later.
+          </label>
+          <div className="row end">
+            <span className="muted small">{chosen.size} selected</span>
+            <button className="primary" disabled={busy || chosen.size === 0 || !folder} onClick={() => void doImport()}>
+              {busy ? "Importing…" : "Create project from chat"}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <div className="banner error">{error}</div>}
+    </Modal>
+  );
+}
+
+export function HandoffModal(props: { projectId: string; onClose: () => void; onSync: () => void }) {
+  const [text, setText] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api.handoffText(props.projectId).then(setText).catch((e) => setError(errorText(e)));
+  }, [props.projectId]);
+  const copy = async () => {
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+  };
+  return (
+    <Modal title="Continue in the Claude app" onClose={props.onClose} wide>
+      <ol className="small steps">
+        <li>Copy the message below. It's built from this project's local memory.</li>
+        <li>Open the Claude app (or ChatGPT), start a new chat and paste it.</li>
+        <li>
+          When you come back, click <strong>I worked outside Continuum</strong> so Continuum records what changed and
+          the next agent knows about it.
+        </li>
+      </ol>
+      <textarea className="handoff-text" readOnly value={text} />
+      {error && <div className="banner error">{error}</div>}
+      <div className="row end gap">
+        <button onClick={props.onSync}>I'm back: record changes</button>
+        <button className="primary" disabled={!text} onClick={() => void copy()}>
+          {copied ? "Copied ✓" : "Copy message"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function SyncModal(props: { projectId: string; onClose: () => void }) {
+  const [note, setNote] = useState("");
+  const [result, setResult] = useState<{ changed: string[]; deleted: string[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const sync = async () => {
+    try {
+      setResult(await api.syncExternalChanges(props.projectId, note));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <Modal title="Record work done outside Continuum" onClose={props.onClose}>
+      {!result ? (
+        <>
+          <p className="small muted">
+            Continuum compares the project folder with how it looked after its last task and saves the difference to
+            project memory, together with your note.
+          </p>
+          <label className="field">
+            <span className="small">What happened? (optional)</span>
+            <textarea
+              value={note}
+              placeholder="e.g. Claude rewrote the checkout page and we decided to drop PayPal."
+              onChange={(e) => setNote(e.target.value)}
+            />
+          </label>
+          <div className="row end">
+            <button className="primary" onClick={() => void sync()}>Record changes</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="small">
+            {result.changed.length + result.deleted.length === 0
+              ? "No file changes found since Continuum's last task."
+              : `Recorded ${result.changed.length} changed and ${result.deleted.length} deleted files.`}
+          </p>
+          <ul className="small file-list">
+            {result.changed.map((p) => <li key={p}>changed: {p}</li>)}
+            {result.deleted.map((p) => <li key={p}>deleted: {p}</li>)}
+          </ul>
+          <div className="row end">
+            <button className="primary" onClick={props.onClose}>Done</button>
+          </div>
+        </>
+      )}
+      {error && <div className="banner error">{error}</div>}
+    </Modal>
+  );
+}

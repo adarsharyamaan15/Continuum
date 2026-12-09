@@ -1,0 +1,102 @@
+{
+  "acceptance_criteria": [
+    {
+      "kind": "file_contains",
+      "needle": "pub fn validate_email",
+      "path": "src/validation.rs"
+    },
+    {
+      "kind": "file_contains",
+      "needle": "validate_email(",
+      "path": "src/registration.rs"
+    },
+    {
+      "kind": "file_exists",
+      "path": "tests/validation_tests.rs"
+    },
+    {
+      "kind": "file_contains",
+      "needle": "email validation",
+      "path": "CHANGELOG.md"
+    },
+    {
+      "kind": "all_subtasks_completed"
+    }
+  ],
+  "checkpoint_id": "cp_example",
+  "commands": [],
+  "completed_subtasks": [
+    {
+      "agent": "mock-claude",
+      "id": "s1-validation-module",
+      "title": "Create a dependency-free email validation module"
+    },
+    {
+      "agent": "mock-claude",
+      "id": "s2-wire-registration",
+      "title": "Call the validator from user registration"
+    }
+  ],
+  "constraints": [
+    "Do not add new third-party dependencies",
+    "Keep the public `register` signature unchanged"
+  ],
+  "contains_simulated_data": true,
+  "created_at": 1800000000000,
+  "decisions": [
+    "[MOCK] Use a dependency-free validator instead of adding the regex crate"
+  ],
+  "files": [
+    {
+      "last_writer": "mock-claude",
+      "path": "src/registration.rs",
+      "sha256": "980787f2ac3e685351f505b87220ae3c24215e700729625e3f96be45994b9754"
+    },
+    {
+      "last_writer": "mock-claude",
+      "path": "src/validation.rs",
+      "sha256": "a9cd0b457bee54d2f28c5b268b69582d0df0bb65c001be7a00f50d9f8d24e7f3"
+    }
+  ],
+  "interrupted_subtask": null,
+  "known_errors": [],
+  "last_event_seq": 11,
+  "objective": "Add email validation to the user registration flow",
+  "pending_approvals": [],
+  "pending_subtasks": [
+    {
+      "id": "s3-unit-tests",
+      "idempotent": true,
+      "title": "Add unit tests and run them"
+    },
+    {
+      "id": "s4-changelog",
+      "idempotent": true,
+      "title": "Document the change in CHANGELOG.md"
+    },
+    {
+      "id": "s5-final-check",
+      "idempotent": true,
+      "title": "Run the full test suite as a final check"
+    }
+  ],
+  "permission_grants": [],
+  "previous_agent": "mock-claude",
+  "project_id": "proj_example",
+  "reason": {
+    "kind": "proactive_handoff",
+    "trigger": "five_hour usage at 87% (confirmed), threshold 85% [MOCK telemetry]"
+  },
+  "recommended_next_action": "Start subtask `s3-unit-tests`: Add unit tests and run them",
+  "schema_version": 1,
+  "status": "checkpointing",
+  "task_id": "task_example",
+  "tests": [],
+  "unresolved_problems": [],
+  "workspace": {
+    "branch": null,
+    "changed_paths": [],
+    "head": null,
+    "kind": "repository"
+  }
+}

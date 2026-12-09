@@ -1,0 +1,17 @@
+[
+  {
+    "title": "Shop backend plan",
+    "create_time": 1765000000.5,
+    "conversation_id": "c-1",
+    "current_node": "n4",
+    "mapping": {
+      "root": { "id": "root", "message": null, "parent": null, "children": ["n1"] },
+      "n1": { "id": "n1", "parent": "root", "children": ["n2"], "message": { "author": { "role": "system" }, "content": { "content_type": "text", "parts": [""] } } },
+      "n2": { "id": "n2", "parent": "n1", "children": ["n3", "n3b"], "message": { "author": { "role": "user" }, "content": { "content_type": "text", "parts": ["Plan a Rust backend for my shop with Stripe payments."] } } },
+      "n3b": { "id": "n3b", "parent": "n2", "children": [], "message": { "author": { "role": "assistant" }, "content": { "content_type": "text", "parts": ["(abandoned branch)"] } } },
+      "n3": { "id": "n3", "parent": "n2", "children": ["n4"], "message": { "author": { "role": "assistant" }, "content": { "content_type": "text", "parts": ["Use Axum, SQLx and Stripe Checkout."] } } },
+      "n4": { "id": "n4", "parent": "n3", "children": [], "message": { "author": { "role": "user" }, "content": { "content_type": "text", "parts": ["Great, also add order emails."] } } }
+    }
+  },
+  { "title": "Empty", "create_time": 1765000001, "current_node": "x", "mapping": { "x": { "id": "x", "parent": null, "message": null } } }
+]

@@ -1,0 +1,14 @@
+[package]
+name = "continuum-quota"
+description = "Quota intelligence: tracks usage windows and decides when an agent is approaching or past its limit, without inventing telemetry."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+continuum-core.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

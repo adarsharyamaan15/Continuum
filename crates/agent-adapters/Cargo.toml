@@ -1,0 +1,23 @@
+[package]
+name = "continuum-agents"
+description = "Agent adapter interface, agent registry, client discovery and deterministic mock agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+continuum-core.workspace = true
+continuum-supervisor.workspace = true
+continuum-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

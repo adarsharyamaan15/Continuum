@@ -1,0 +1,19 @@
+[package]
+name = "continuum-workspace"
+description = "Workspace ownership (fenced leases), safe path resolution, file hashing and Git state for Continuum."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+continuum-core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

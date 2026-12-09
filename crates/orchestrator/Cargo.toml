@@ -1,0 +1,32 @@
+[package]
+name = "continuum-orchestrator"
+description = "Continuum orchestration engine: task lifecycle, agent selection, proactive handoff, reactive failover, recovery and permission preservation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "continuum-demo"
+path = "src/bin/continuum-demo.rs"
+
+[dependencies]
+async-trait.workspace = true
+continuum-agents.workspace = true
+continuum-checkpoint.workspace = true
+continuum-context.workspace = true
+continuum-core.workspace = true
+continuum-quota.workspace = true
+continuum-storage.workspace = true
+continuum-supervisor.workspace = true
+continuum-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
