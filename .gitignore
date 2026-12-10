@@ -84,3 +84,5 @@ Thumbs.db
 Desktop.ini
 .idea/
 .vscode/
+# Full-resolution artwork drafts
+/generated_images/

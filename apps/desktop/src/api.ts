@@ -18,6 +18,8 @@ export interface AgentStatus {
   blockers: string[];
   warnings: string[];
   verification: string;
+  /** Continuing in this agent yourself, separate from automatic runs. */
+  manual: { available: boolean; detail: string } | null;
 }
 
 export interface Project {
@@ -124,6 +126,7 @@ export const api = {
   deleteMemory: (projectId: string, memoryId: number) =>
     invoke<boolean>("delete_memory", { projectId, memoryId }),
   handoffText: (projectId: string) => invoke<string>("handoff_text", { projectId }),
+  openClaudeCode: (projectId: string) => invoke<void>("open_claude_code", { projectId }),
   syncExternalChanges: (projectId: string, note: string) =>
     invoke<{ changed: string[]; deleted: string[] }>("sync_external_changes", { projectId, note }),
 };

@@ -59,19 +59,24 @@ pub fn assurance_from_auth_status(json: &Value, exit_ok: bool) -> Assurance {
             billing: BillingAssurance::SubscriptionVerified {
                 how: "`claude auth status` reports authMethod=claude.ai".into(),
                 overage: OverageRisk::Unknown {
-                    reason: "Anthropic does not document how headless (`claude -p`) usage is counted, and \
-                             extra-usage settings are not exposed"
+                    reason: "Continuum can't see whether extra usage is on for your plan, and an \
+                             ANTHROPIC_API_KEY, if set, is billed instead of your subscription"
                         .into(),
                 },
             },
-            notes: vec![format!("Claude plan: {}", plan.unwrap_or_else(|| "unknown".into()))],
+            notes: vec![format!(
+                "Claude plan: {}",
+                plan.unwrap_or_else(|| "unknown".into())
+            )],
         },
         "api_key" | "api_key_helper" => Assurance {
             auth: AuthMethod::ApiKey,
             billing: BillingAssurance::PaidUsage {
                 reason: format!("Claude Code would use an API key (authMethod={method})"),
             },
-            notes: vec!["remove the API key / apiKeyHelper setting to use your subscription".into()],
+            notes: vec![
+                "remove the API key / apiKeyHelper setting to use your subscription".into(),
+            ],
         },
         "third_party" => Assurance {
             auth: AuthMethod::CloudProvider {
@@ -83,7 +88,9 @@ pub fn assurance_from_auth_status(json: &Value, exit_ok: bool) -> Assurance {
             notes: vec![],
         },
         other => Assurance {
-            auth: AuthMethod::Other { name: other.to_owned() },
+            auth: AuthMethod::Other {
+                name: other.to_owned(),
+            },
             billing: BillingAssurance::Unverified {
                 reason: format!("sign-in method `{other}` doesn't confirm a subscription plan"),
             },

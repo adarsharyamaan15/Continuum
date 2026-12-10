@@ -63,6 +63,34 @@ pub struct AgentStatusView {
     warnings: Vec<String>,
     /// How the capability claims were established: live, documented or simulated.
     verification: String,
+    /// Whether the user can continue a project in this agent themselves
+    /// ("Copy and open Claude Code"), separate from automatic runs. `None` for agents
+    /// without a manual route.
+    manual: Option<ManualHandoffView>,
+}
+
+#[derive(Serialize)]
+pub struct ManualHandoffView {
+    available: bool,
+    detail: String,
+}
+
+/// Manual Claude Code handoff needs only the installed CLI; sign-in happens
+/// in Claude Code itself. Independent of the automatic adapter's status.
+fn claude_manual_handoff(installed: Option<&Path>) -> ManualHandoffView {
+    match installed {
+        Some(path) => ManualHandoffView {
+            available: true,
+            detail: format!(
+                "Available ({}). It opens in Terminal for you to use, and asks you to sign in if needed.",
+                path.display()
+            ),
+        },
+        None => ManualHandoffView {
+            available: false,
+            detail: "Install Claude Code to continue projects in it yourself.".into(),
+        },
+    }
 }
 
 fn status_of(availability: &Availability) -> (String, String) {
@@ -132,6 +160,7 @@ async fn agent_status(
         blockers,
         warnings,
         verification: format!("{:?}", caps.verification).to_lowercase(),
+        manual: None,
     }
 }
 
@@ -157,7 +186,7 @@ pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentSta
         })
         .collect();
     let codex = agent_status(state.codex.as_ref(), "Codex", false, usage, &home).await;
-    let claude = agent_status(
+    let mut claude = agent_status(
         state.claude.as_ref(),
         "Claude Code",
         true,
@@ -165,6 +194,8 @@ pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentSta
         &home,
     )
     .await;
+    let installed = continuum_agents::discovery::find_on_path("claude");
+    claude.manual = Some(claude_manual_handoff(installed.as_deref()));
     Ok(vec![codex, claude])
 }
 
@@ -687,6 +718,14 @@ pub fn handoff_text(state: State<'_, AppState>, project_id: String) -> CmdResult
         memory: &memory,
         changed_files: &changed,
     }))
+}
+
+/// Opens the user's own Claude Code in Terminal, in the project folder, for
+/// them to drive. Continuum sends it nothing.
+#[tauri::command]
+pub fn open_claude_code(state: State<'_, AppState>, project_id: String) -> CmdResult<()> {
+    let project = require_project(&state, &project_id)?;
+    crate::claude_code::open_in_terminal(&project.root)
 }
 
 #[derive(Serialize)]

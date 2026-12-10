@@ -47,11 +47,8 @@ export default function App() {
 
   useEffect(() => {
     refreshAgents();
-    refreshProjects()
-      .then((list) => {
-        if (list.length > 0) setSelected(list[0].id);
-      })
-      .catch((e) => setError(errorText(e)));
+    // Every launch starts on the dashboard; projects open from the sidebar.
+    refreshProjects().catch((e) => setError(errorText(e)));
   }, [refreshAgents, refreshProjects]);
 
   useEffect(() => {
@@ -103,13 +100,12 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand">
+        <button className="brand" onClick={() => setSelected(null)} title="Back to the dashboard">
           <div className="logo" aria-hidden />
           <div>
             <h1>Continuum</h1>
-            <p className="muted small">One conversation, many agents</p>
           </div>
-        </div>
+        </button>
         <div className="side-actions">
           <button className="primary" onClick={() => setModal("new")}>+ New project</button>
           <button onClick={() => setModal("import")}>Import a chat</button>
@@ -123,7 +119,12 @@ export default function App() {
               className={`project-item ${p.id === selected ? "active" : ""}`}
               onClick={() => setSelected(p.id)}
             >
-              <span className="project-name">{p.name}</span>
+              <span className="project-name">
+                {p.name}
+                {approvals.some((a) => a.project_id === p.id) && (
+                  <span className="tag attention" title="Waiting for your answer">needs you</span>
+                )}
+              </span>
               <span className="muted tiny ellipsis">{p.root}</span>
             </button>
           ))}
@@ -188,6 +189,7 @@ function AgentsPanel({ agents, onRefresh }: { agents: AgentStatus[] | null; onRe
             <span className={`status-dot ${a.status}`} title={a.detail} />
           </div>
           <div className="muted tiny">
+            {a.manual && "Automatic runs: "}
             {a.status === "ready" ? "Ready" : a.status === "blocked" ? "Blocked" : a.detail}
           </div>
           {a.billing && <div className="tiny billing">{a.billing}</div>}
@@ -212,10 +214,16 @@ function AgentsPanel({ agents, onRefresh }: { agents: AgentStatus[] | null; onRe
               </div>
             </div>
           ))}
+          {a.manual && (
+            <div className={`tiny manual ${a.manual.available ? "available" : ""}`}>
+              <strong>Continue in Claude Code yourself: </strong>
+              {a.manual.detail}
+            </div>
+          )}
           {a.id === "claude-code" && a.status === "not_installed" && (
             <div className="tiny muted hint">
-              Install Claude Code from Anthropic, run <code>claude</code> once in Terminal to sign in, then refresh.
-              Until then you can use “Continue in Claude app”.
+              Install Claude Code with Anthropic's instructions at <code>code.claude.com/docs/en/setup</code>, then
+              refresh. Until then you can still copy the handoff into the Claude or ChatGPT app.
             </div>
           )}
           {a.id === "codex" && a.status === "not_signed_in" && (
@@ -232,19 +240,22 @@ function AgentsPanel({ agents, onRefresh }: { agents: AgentStatus[] | null; onRe
 function Welcome({ onNew, onImport }: { onNew: () => void; onImport: () => void }) {
   return (
     <div className="welcome">
-      <h2>Work on a project with every coding agent you already have.</h2>
-      <p className="muted">
-        Continuum runs Codex (and Claude Code, experimental) in your project folder, keeps a local memory of
-        everything that happened, and moves the work to another agent when one runs out of usage.
-      </p>
+      <div className="workspace-cover">
+        <div className="cover-copy">
+          <h2>Your workspace</h2>
+          <p>Keep your code, conversations, and agent handoffs together.</p>
+        </div>
+      </div>
       <div className="welcome-actions">
         <button className="card-button" onClick={onNew}>
-          <strong>Start a new project</strong>
-          <span className="muted small">Pick a folder (empty or an existing codebase) and describe what you want.</span>
+          <span className="action-icon" aria-hidden="true">+</span>
+          <strong>New project</strong>
+          <span className="muted small">Start with an empty folder or an existing codebase.</span>
         </button>
         <button className="card-button" onClick={onImport}>
-          <strong>Import a ChatGPT or Claude chat</strong>
-          <span className="muted small">Turn a conversation you already had into a project with full context.</span>
+          <span className="action-icon" aria-hidden="true">↙</span>
+          <strong>Import a conversation</strong>
+          <span className="muted small">Bring a ChatGPT or Claude conversation into your project.</span>
         </button>
       </div>
     </div>
@@ -302,8 +313,8 @@ function ProjectScreen(props: ProjectScreenProps) {
           <div className="muted tiny ellipsis">{project.root}</div>
         </div>
         <div className="head-actions">
-          <button onClick={props.onHandoff} title="Copy a handoff message to paste into the Claude or ChatGPT app">
-            Continue in Claude app
+          <button onClick={props.onHandoff} title="Continue this project yourself in Claude Code, or in the Claude or ChatGPT app">
+            Continue elsewhere
           </button>
           <button onClick={props.onSync} title="Tell Continuum about work you did outside it">
             I worked outside Continuum
@@ -399,9 +410,10 @@ function Conversation({ detail, onResume }: { detail: ProjectDetail; onResume: (
   if (detail.tasks.length === 0) {
     return (
       <div className="conversation-empty">
-        <p>Describe what you want built or changed in this project.</p>
+        <div className="conversation-art" aria-hidden="true" />
+        <h3>What are we working on?</h3>
         <p className="muted small">
-          Example: “Create a simple landing page with a signup form” or “Add tests for the payment module”.
+          Describe a change, ask a question, or pick up an earlier conversation.
           {detail.memory.some((m) => m.kind === "imported_chat") &&
             " Your imported chat is in the project memory, so you can say “continue where we left off”."}
         </p>

@@ -5,13 +5,17 @@
 //! Claude Code and signs in through Anthropic's own flow; Continuum never
 //! touches credentials and never uses `--bare` or API keys.
 //!
-//! Policy status: Anthropic's terms do not say whether a third-party app may
-//! launch the user's own Claude Code binary. This adapter is therefore
-//! labelled experimental. See `docs/PROVIDER_INTEGRATIONS.md`.
+//! Policy status (re-checked 2026-12-10): Anthropic's published guidance
+//! doesn't permit a third-party app to send requests through a user's Pro or
+//! Max plan on their behalf, and the Agent SDK overview says third-party
+//! developers may not offer claude.ai login or rate limits for their products
+//! "unless previously approved". Execution therefore stays blocked
+//! ([`INTEGRATION_BLOCKER`]) pending Anthropic's written approval. See
+//! `docs/PROVIDER_INTEGRATIONS.md`.
 //!
 //! The stream format below follows Anthropic's headless docs. Rate-limit
-//! events come from community reports and must be re-checked against a real
-//! installation; Claude Code was not installed on the development machine.
+//! events come from community reports and have not been checked against a
+//! live run, because this adapter has never been run against the real CLI.
 //!
 //! Mapping:
 //! - one Continuum subtask = one `claude -p` invocation; later subtasks
@@ -60,17 +64,19 @@ pub struct ClaudeCodeAdapter {
     clock: Arc<dyn Clock>,
 }
 
-/// Why the Claude integration is blocked. Based on Anthropic's legal and
-/// headless documentation (read 2026-12-10). Anthropic documents conditions
-/// for running Claude Code inside products, and separately says products
-/// built on the Agent SDK should use API keys, describing `claude -p` as the
-/// Agent SDK via the CLI. Changing this needs a compliance review against
-/// those conditions or written confirmation from Anthropic.
-pub const INTEGRATION_BLOCKER: &str = "Anthropic documents conditions for running Claude Code inside products \
-(unmodified binary, each user signs in with their own credentials, no reselling or intermediating usage, \
-applicable commercial terms) and separately says Agent SDK products should use API keys, describing `claude -p` \
-as the Agent SDK via the CLI. Continuum has not been reviewed against those conditions, so Claude execution \
-stays blocked until that review is done or Anthropic confirms in writing.";
+/// Why automatic Claude execution is blocked. Based on Anthropic's legal and
+/// compliance page (read 2026-12-10). It allows products to run the
+/// unmodified Claude Code binary under the Commercial Terms with each user
+/// signing in themselves, but it does not permit third-party developers to
+/// route requests through Free, Pro, Max or Ultra plan credentials on their
+/// users' behalf, and it points developers (Agent SDK included) to API keys
+/// or a cloud provider. Continuum's automatic handoff writes the prompt and
+/// sends it to `claude -p` itself, which that page doesn't clearly allow.
+/// The manual route ("Copy and open Claude Code") opens the official CLI for
+/// the user to drive, and stays available.
+pub const INTEGRATION_BLOCKER: &str = "Anthropic doesn't permit apps to send requests through your Pro or Max \
+plan on your behalf, so Continuum won't run Claude Code for you until Anthropic confirms it's allowed. You can still \
+work in Claude Code yourself: in a project, click \"Continue elsewhere\", then \"Copy and open Claude Code\".";
 
 impl ClaudeCodeAdapter {
     /// The capability matrix entry for Claude Code (from documentation; the

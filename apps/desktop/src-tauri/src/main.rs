@@ -1,6 +1,7 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod claude_code;
 mod commands;
 mod resolver;
 mod state;
@@ -33,6 +34,7 @@ fn main() {
             commands::delete_memory,
             commands::set_memory_shared,
             commands::handoff_text,
+            commands::open_claude_code,
             commands::sync_external_changes,
         ])
         .run(tauri::generate_context!())

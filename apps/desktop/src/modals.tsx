@@ -187,31 +187,70 @@ export function ImportModal(props: { onClose: () => void; onCreated: (p: Project
 
 export function HandoffModal(props: { projectId: string; onClose: () => void; onSync: () => void }) {
   const [text, setText] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [done, setDone] = useState<"copied" | "opened" | null>(null);
+  const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     api.handoffText(props.projectId).then(setText).catch((e) => setError(errorText(e)));
   }, [props.projectId]);
   const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
+    setError(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setDone("copied");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  const openClaudeCode = async () => {
+    setError(null);
+    setOpening(true);
+    try {
+      await navigator.clipboard.writeText(text);
+      await api.openClaudeCode(props.projectId);
+      setDone("opened");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setOpening(false);
+    }
   };
   return (
-    <Modal title="Continue in the Claude app" onClose={props.onClose} wide>
+    <Modal title="Continue this project elsewhere" onClose={props.onClose} wide>
       <ol className="small steps">
-        <li>Copy the message below. It's built from this project's local memory.</li>
-        <li>Open the Claude app (or ChatGPT), start a new chat and paste it.</li>
+        <li>
+          <strong>Claude Code (Terminal):</strong> Continuum copies the message below and opens your installed Claude
+          Code in Terminal, in this project's folder. Paste the message (Cmd+V), press Return and work with Claude Code
+          yourself. If it isn't signed in yet, it will ask you to sign in first.
+        </li>
+        <li>
+          <strong>Claude or ChatGPT desktop app:</strong> copy the message, start a new chat and paste it.
+        </li>
         <li>
           When you come back, click <strong>I worked outside Continuum</strong> so Continuum records what changed and
           the next agent knows about it.
         </li>
       </ol>
+      <p className="tiny muted">
+        Continuum doesn't send anything to Claude Code or see what happens there. Claude Code uses whatever account it's
+        signed in with in your Terminal: if <code>ANTHROPIC_API_KEY</code> is set there, it bills that API key instead
+        of your subscription. Run <code>/status</code> in Claude Code to check.
+      </p>
       <textarea className="handoff-text" readOnly value={text} />
       {error && <div className="banner error">{error}</div>}
+      {done === "opened" && (
+        <div className="banner info">
+          Terminal should now be open with Claude Code waiting in this project's folder, and the message is on your
+          clipboard. Continuum can't see whether you send it or what happens next.
+        </div>
+      )}
       <div className="row end gap">
         <button onClick={props.onSync}>I'm back: record changes</button>
-        <button className="primary" disabled={!text} onClick={() => void copy()}>
-          {copied ? "Copied ✓" : "Copy message"}
+        <button disabled={!text} onClick={() => void copy()}>
+          {done === "copied" ? "Copied ✓" : "Copy message"}
+        </button>
+        <button className="primary" disabled={!text || opening} onClick={() => void openClaudeCode()}>
+          {opening ? "Opening…" : "Copy and open Claude Code"}
         </button>
       </div>
     </Modal>

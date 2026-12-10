@@ -42,6 +42,7 @@
 - A handoff never silently moves work to an agent with weaker guarantees; the project must opt in with `allow_weaker_handoff`.
 - Adapters without a supported billing check are ineligible by default (fail closed).
 - Claude Code execution is blocked twice: by eligibility, and by the adapter itself (`ClaudeCodeAdapter::start` refuses while the integration is unconfirmed).
+- "Copy and open Claude Code" (manual handoff) runs no Claude command on the user's behalf. It writes a private, self-deleting launcher (mode 0700, in the user's temporary folder) that changes to the project folder, single-quoted, and starts `claude` with no arguments in the user's interactive login shell, then opens it in Terminal. The folder comes from the stored project, not from the window, and the handoff text is only placed on the clipboard.
 - Not yet covered: provider settings that can't be read through a supported interface (e.g. Claude extra-usage settings). Overage is reported as possible or unknown, never as "none" without evidence.
 
 ## Secret redaction
