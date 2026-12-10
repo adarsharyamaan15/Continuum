@@ -20,6 +20,23 @@ pub struct ProjectRecord {
     pub created_at: Millis,
 }
 
+/// A memory entry to create.
+#[derive(Clone, Debug)]
+pub struct NewMemory {
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub source: String,
+    pub shared: bool,
+}
+
+/// Why an atomic project-with-memories creation failed.
+#[derive(Debug)]
+pub enum ImportFailure<E> {
+    Store(crate::StoreError),
+    Entry(E),
+}
+
 #[derive(Clone, Debug)]
 pub struct MemoryRecord {
     pub id: i64,
@@ -67,6 +84,42 @@ impl Store {
             "INSERT INTO projects (id, root, created_at, name) VALUES (?1, ?2, ?3, ?4)",
             params![id.as_str(), root.to_string_lossy(), self.now(), name],
         )?;
+        Ok(id)
+    }
+
+    /// Creates a project together with its initial memory in **one
+    /// transaction**. If any entry fails (including errors produced while the
+    /// entries are being built), nothing is written: no project, no memory.
+    /// Used by chat import so a failed import never leaves partial records.
+    pub fn create_project_with_memories<E>(
+        &self,
+        root: &Path,
+        name: &str,
+        entries: impl IntoIterator<Item = std::result::Result<NewMemory, E>>,
+    ) -> std::result::Result<ProjectId, ImportFailure<E>> {
+        let id = ProjectId::new(generate_id("proj"));
+        let now = self.now();
+        let mut conn = self.conn().map_err(ImportFailure::Store)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| ImportFailure::Store(e.into()))?;
+        tx.execute(
+            "INSERT INTO projects (id, root, created_at, name) VALUES (?1, ?2, ?3, ?4)",
+            params![id.as_str(), root.to_string_lossy(), now, name],
+        )
+        .map_err(|e| ImportFailure::Store(e.into()))?;
+        for entry in entries {
+            let entry = entry.map_err(ImportFailure::Entry)?;
+            let title = continuum_core::redact::redact_text(&entry.title);
+            let body = continuum_core::redact::redact_text(&entry.body);
+            tx.execute(
+                "INSERT INTO memory (project_id, kind, title, body, source, at, shared) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id.as_str(), entry.kind, title.as_ref(), body.as_ref(), entry.source, now, entry.shared],
+            )
+            .map_err(|e| ImportFailure::Store(e.into()))?;
+        }
+        // Dropping `tx` without commit (on any `?` above) rolls everything back.
+        tx.commit().map_err(|e| ImportFailure::Store(e.into()))?;
         Ok(id)
     }
 
@@ -314,6 +367,51 @@ mod tests {
             .search_memory(&p, "payments", 5)
             .expect("search")
             .is_empty());
+    }
+
+    #[test]
+    fn project_with_memories_is_all_or_nothing() {
+        let s = Store::open_in_memory(Arc::new(ManualClock::new(1))).expect("store");
+        let entry = |t: &str| -> std::result::Result<NewMemory, String> {
+            Ok(NewMemory {
+                kind: "imported_chat".into(),
+                title: t.into(),
+                body: "body".into(),
+                source: "test".into(),
+                shared: false,
+            })
+        };
+        let ok = s
+            .create_project_with_memories(
+                Path::new("/tmp/a"),
+                "A",
+                vec![entry("one"), entry("two")],
+            )
+            .expect("created");
+        assert_eq!(s.memory(&ok).expect("memory").len(), 2);
+        assert!(s.memory(&ok).expect("memory").iter().all(|m| !m.shared));
+
+        let failed = s.create_project_with_memories(
+            Path::new("/tmp/b"),
+            "B",
+            vec![
+                entry("one"),
+                Err("conversion failed".to_owned()),
+                entry("three"),
+            ],
+        );
+        assert!(matches!(failed, Err(ImportFailure::Entry(_))));
+        assert_eq!(
+            s.list_projects().expect("list").len(),
+            1,
+            "no partial project was left behind"
+        );
+        let rows: i64 = s
+            .conn()
+            .expect("conn")
+            .query_row("SELECT COUNT(*) FROM memory", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(rows, 2, "no partial memory was left behind");
     }
 
     #[test]

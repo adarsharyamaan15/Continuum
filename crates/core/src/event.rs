@@ -6,6 +6,7 @@
 //! instead of relying on an agent's own summary.
 
 use crate::ids::{ApprovalId, SubtaskId};
+use crate::operation::{OperationEvent, OperationObservation};
 use crate::permission::{ApprovalRequest, Decision};
 use crate::quota::QuotaSignal;
 use crate::Millis;
@@ -55,7 +56,8 @@ pub enum AgentEvent {
         signal: QuotaSignal,
     },
     ApprovalRequested {
-        request: ApprovalRequest,
+        // Boxed: keeps `AgentEvent` small.
+        request: Box<ApprovalRequest>,
     },
     Stopped {
         reason: StopReason,
@@ -69,6 +71,13 @@ pub enum AgentEvent {
         /// Start time as reported by the OS; guards against PID reuse.
         started: String,
         command: String,
+    },
+    /// A lifecycle report about one significant operation (command, file
+    /// change, tool call), recorded in the operation ledger (ADR 0007).
+    Operation {
+        // Boxed: keeps `AgentEvent` small.
+        observation: Box<OperationObservation>,
+        event: OperationEvent,
     },
 }
 
@@ -89,6 +98,7 @@ impl AgentEvent {
             AgentEvent::ApprovalRequested { .. } => "approval_requested",
             AgentEvent::Stopped { .. } => "stopped",
             AgentEvent::ProcessStarted { .. } => "process_started",
+            AgentEvent::Operation { .. } => "operation",
         }
     }
 }

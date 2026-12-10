@@ -20,7 +20,7 @@ Evidence recorded on 2026-12-09. Live results below are historical observations,
    - `rateLimitReachedType: null` (enum includes `rate_limit_reached`, `workspace_*_usage_limit_reached`, `*_credits_depleted`).
 
    **Conclusion: Codex exposes confirmed percentage telemetry for two simultaneous windows, plus a push notification on change.** This is exactly the input the quota engine's `Confirmed` path expects. A configurable 85% threshold is meaningful for Codex.
-4. `account/rateLimits/updated` is documented in the schema as a *sparse* update to be merged into the last full snapshot. The adapter must merge it, not replace the snapshot.
+4. `account/rateLimits/updated` is documented in the schema as a *sparse* update to be merged into the last full snapshot. The adapter merges per window: each non-null window replaces only that window's reading, and null windows are ignored.
 
 ### Recorded live runs (2026-12-09, codex-cli 0.175.0)
 
@@ -38,11 +38,53 @@ Evidence recorded on 2026-12-09. Live results below are historical observations,
 - **Process tree:** `codex` is a Node wrapper (`#!/usr/bin/env node`) around a native binary. The adapter now runs it as a supervised process group and verifies the whole tree is gone. Live test: no `codex app-server` process remained after the run.
 - **Environment:** `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY` etc. are removed from Codex's environment.
 
+### Read-only checks recorded 2026-12-10 (no model call)
+
+- `account/read` → `account.type` = `chatgpt`, with a `planType`. Only the type and plan are used; identifying fields are ignored.
+- `account/rateLimits/read` → `rateLimits.credits` = `{hasCredits, unlimited, balance}`. Continuum reports overage as *possible* when credits exist or are unlimited, *not detected* when neither applies, and *unknown* when the field is missing.
+- `thread/start` with `ephemeral: true` returns `modelProvider: "openai"` for a ChatGPT sign-in. The adapter checks this field on every run and refuses any other provider.
+- OpenAI's app-server documentation states that only `completed` indicates a successful turn (`failed` and `interrupted` do not), which matches the adapter. It also states that apps may be allowed to "use credits after reaching your usage limit", which is why credits count as possible overage.
+
+### Live runs recorded 2026-12-10 (codex-cli 0.175.0, opt-in tests)
+
+These are real provider runs, separate from the simulated scenario tests:
+- `live_codex` (adapter only): the turn completed; `hello.txt` was written by a shell command and caught by the snapshot diff; no `codex app-server` process remained.
+- `live_codex_orchestrated::codex_full_workflow_through_the_engine`:
+  - the request completed in about 19 s;
+  - eligibility passed, and no `eligibility_changed` was recorded;
+  - 6 confirmed provider usage readings were recorded;
+  - the file change was reconciled;
+  - the completion checkpoint was valid;
+  - `execution_released` was recorded and the recorded process group was confirmed gone.
+- `live_codex_orchestrated::codex_cancellation_stops_the_running_command`:
+  - Codex was running `sleep 25` when Continuum cancelled the task;
+  - the task ended as cancelled about 0.7 s after the request, and the command's process was gone;
+  - the Codex process group was confirmed gone, and `execution_released` was recorded;
+  - the follow-up step (`done.txt`) never ran.
+
+  This verifies that cancellation stops the running command. It does not prove workspace consistency for every possible interrupted command.
+- No Codex or test processes were left after the three runs (process lists compared before and after).
+
+### Operation ledger mapping (2026-12-10)
+
+- **Sandbox evidence:** the sandbox comes from the `thread/start` response's `sandbox` (`SandboxPolicy`: `workspaceWrite` with `networkAccess` and `writableRoots`, `readOnly`, `dangerFullAccess`, `externalSandbox`). This is what Codex reports it applied, not what Continuum asked for.
+- **Item mapping:** `item/started` and `item/completed` for `commandExecution`, `fileChange` and `mcpToolCall` map to ledger events, keyed by `threadId` plus item `id`. Status `completed`, `failed` or `declined` and `exitCode` give the outcome; `inProgress` leaves it open.
+- **Hints:** `commandActions` (described by OpenAI as best-effort parsing) and an MCP `readOnlyHint` are shown as hints only.
+- **Approvals:** approval requests carry `itemId`, so the operation is recorded before it can run.
+
+### Ledger observed live (2026-12-10, codex-cli 0.175.0)
+
+- **Successful command:** `item/started` and `item/completed` for `commandExecution` arrived with the thread id and an `exec-…` item id. The `thread/start` response reported `workspaceWrite` with network off. Ledger: `Started` → `Finished(Completed, 0)`.
+- **Interrupted command:** after `turn/interrupt`, Codex sent no `item/completed` for the running `sleep`. Continuum closed it as interrupted with an unknown outcome.
+- **App killed with SIGKILL mid-command:** Codex and the command exited with it. On restart the operation was closed and resumption paused at the review.
+
 ### Not yet verified
 
-- Behavior of `turn/interrupt` mid-turn (is the workspace left consistent?). Safe boundary candidate: `turn/completed`.
+- Workspace consistency after `turn/interrupt` interrupts a command that was mid-write. Cancellation of a running command is verified (above); partial writes are reconciled by the snapshot diff but not by a live test.
+- Restart recovery with real Codex: hard-killing Continuum mid-turn is not covered by a live test; restart reaping is verified with real (non-Codex) process trees only.
 - A real `usageLimitExceeded` event (mapped to reactive failover; covered only by unit tests with recorded shapes).
 - Exact shape of a limit-reached failure during a turn (error notification vs `turn/completed` status).
+- Reaping a Codex process tree that survives an app crash. In the observed crash runs, Codex and its command exited together with the app.
 - Stability guarantees of an `[experimental]` protocol across CLI updates. The adapter should pin and check the protocol version at `initialize`.
 
 ### Integration and billing checks
@@ -57,7 +99,10 @@ From *Run Claude Code programmatically* (code.claude.com/docs/en/headless):
 
 - Headless mode: `claude -p "<prompt>"`; `--output-format stream-json` (requires `--verbose`; `--include-partial-messages` for deltas).
 - Sessions: `--resume <session_id>` (id from JSON output), `--continue`.
-- Permissions: `--allowedTools`, `--permission-mode` (`auto`, `dontAsk`, `acceptEdits`); in recent versions `-p` defaults to manual mode, where a `PermissionRequest` hook or `--permission-prompt-tool` decides approvals. That is the hook Continuum would use to route approvals.
+- Permissions: `--allowedTools`; `--permission-mode` takes `default` (alias `manual`), `acceptEdits`, `plan`, `auto`, `dontAsk` or `bypassPermissions`. Since v2.1.302, `-p` without a mode runs in `default`, where calls needing approval are denied unless an allow rule, a `PermissionRequest` hook, `canUseTool` or `--permission-prompt-tool` approves them. `--permission-prompt-tool` / `--permission-prompts host` is how Continuum could route approvals.
+- `acceptEdits` auto-approves file edits and `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` for paths inside the working directory. It still asks for paths outside it, protected paths and other Bash commands.
+- `claude auth status` (JSON) reports `loggedIn`, `authMethod` (`none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper`, `third_party`), `apiProvider` and `subscriptionType`, plus identifying fields that Continuum ignores. Field shape checked with CLI 2.1.337.
+- Authentication precedence (documented): cloud-provider flags, then `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY` (always used in `-p` when present), then `apiKeyHelper`, then `CLAUDE_CODE_OAUTH_TOKEN`, then profiles, then subscription login. Continuum scrubs the environment variables and detects the rest through `authMethod`.
 - Retry/limit signalling: a `system/api_retry` event whose `error` can be `rate_limit`, `billing_error`, `authentication_failed`, `overloaded`, ….
 - `--bare` mode never reads OAuth credentials and **does not use the subscription** (API key only). Continuum must never fall back to it silently.
 

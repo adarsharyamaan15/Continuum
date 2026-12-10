@@ -53,6 +53,13 @@ pub enum MockAction {
         failed: u32,
     },
     Decision(String),
+    /// Ledger reports about one operation, emitted in the given order (which
+    /// may be duplicated, incomplete or out of order on purpose). Combine
+    /// with `Write` to model an effect that happened.
+    Operation {
+        observation: continuum_core::operation::OperationObservation,
+        events: Vec<continuum_core::operation::OperationEvent>,
+    },
 }
 
 /// What each subtask does. Shared by both mock agents: they solve the same
@@ -136,6 +143,9 @@ pub struct MockScript {
     pub capabilities: Option<Capabilities>,
     /// Override the reported sign-in/billing assurance (default: simulated).
     pub assurance: Option<continuum_core::capability::Assurance>,
+    /// Assurance reported from the second call onwards (to model a sign-in
+    /// or billing change between selection and execution).
+    pub assurance_later: Option<continuum_core::capability::Assurance>,
 }
 
 impl MockScript {
@@ -165,6 +175,14 @@ impl MockScript {
 
     pub fn assurance(mut self, assurance: continuum_core::capability::Assurance) -> Self {
         self.assurance = Some(assurance);
+        self
+    }
+
+    pub fn assurance_changes_to(
+        mut self,
+        assurance: continuum_core::capability::Assurance,
+    ) -> Self {
+        self.assurance_later = Some(assurance);
         self
     }
 
@@ -232,6 +250,8 @@ impl Shared {
 pub struct MockAgent {
     descriptor: AgentDescriptor,
     assurance: continuum_core::capability::Assurance,
+    assurance_later: Option<continuum_core::capability::Assurance>,
+    assurance_calls: std::sync::atomic::AtomicUsize,
     availability: Mutex<Availability>,
     shared: Arc<Shared>,
 }
@@ -260,6 +280,8 @@ impl MockAgent {
             .unwrap_or_else(continuum_core::capability::Assurance::simulated);
         Self {
             assurance,
+            assurance_later: script.assurance_later.clone(),
+            assurance_calls: std::sync::atomic::AtomicUsize::new(0),
             descriptor: AgentDescriptor {
                 id: AgentId::new(id),
                 display_name: display_name.to_owned(),
@@ -343,7 +365,13 @@ impl AgentAdapter for MockAgent {
         &self,
         _workspace: &std::path::Path,
     ) -> continuum_core::capability::Assurance {
-        self.assurance.clone()
+        let call = self
+            .assurance_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match (&self.assurance_later, call) {
+            (Some(later), n) if n > 0 => later.clone(),
+            _ => self.assurance.clone(),
+        }
     }
 
     async fn start(&self, request: ExecutionRequest) -> Result<AgentRun, AdapterError> {
@@ -366,6 +394,7 @@ impl AgentAdapter for MockAgent {
             log.contexts.push(request.context.clone());
         });
         let runner = Runner {
+            agent_id: self.descriptor.id.clone(),
             shared: Arc::clone(&self.shared),
             events: event_tx,
             control: control_rx,
@@ -394,6 +423,7 @@ enum Boundary {
 }
 
 struct Runner {
+    agent_id: AgentId,
     shared: Arc<Shared>,
     events: mpsc::Sender<AgentEvent>,
     control: mpsc::Receiver<ControlSignal>,
@@ -646,8 +676,23 @@ impl Runner {
                             args: args.clone(),
                         },
                         rationale: "[MOCK] verify the change compiles and tests pass".into(),
+                        // Mocks run in-process: their context is the workspace and a
+                        // fixed "simulated" environment.
+                        context: Some(continuum_core::ApprovalContext {
+                            provider: self.agent_id.clone(),
+                            working_directory: self.writer.workspace_root().display().to_string(),
+                            sandbox: "in-process".into(),
+                            environment: "simulated".into(),
+                            policy: String::new(),
+                        }),
+                        operation: None,
                     };
-                    if !self.emit(AgentEvent::ApprovalRequested { request }).await {
+                    if !self
+                        .emit(AgentEvent::ApprovalRequested {
+                            request: Box::new(request),
+                        })
+                        .await
+                    {
                         return false;
                     }
                     if !self.await_approval(&id, program).await {
@@ -674,6 +719,23 @@ impl Runner {
                     failed: *failed,
                 })
                 .await
+            }
+            MockAction::Operation {
+                observation,
+                events,
+            } => {
+                for event in events {
+                    if !self
+                        .emit(AgentEvent::Operation {
+                            observation: Box::new(observation.clone()),
+                            event: event.clone(),
+                        })
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             MockAction::Decision(summary) => {
                 self.emit(AgentEvent::DecisionRecorded {

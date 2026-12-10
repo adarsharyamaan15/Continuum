@@ -7,12 +7,15 @@ use crate::validate;
 use continuum_agents::{AgentAdapter, Availability};
 use continuum_context::handoff::{guided_handoff_text, HandoffInput};
 use continuum_context::import::read_export;
+use continuum_core::capability::{
+    evaluate, Assurance, AuthMethod, BillingAssurance, OverageRisk, SecurityRequirements,
+};
 use continuum_core::{
     AcceptanceCriterion, AgentEvent, AgentId, Decision, GrantScope, MemoryNote, ProjectId, Subtask,
     TaskId, TaskSpec, UserDecision,
 };
 use continuum_orchestrator::TaskOutcome;
-use continuum_storage::{EventSource, ProjectRecord};
+use continuum_storage::{EventSource, ImportFailure, NewMemory, ProjectRecord};
 use continuum_workspace::{snapshot, Snapshot};
 use serde::Serialize;
 use serde_json::json;
@@ -48,10 +51,18 @@ pub struct AgentStatusView {
     id: String,
     name: String,
     experimental: bool,
-    /// `ready`, `not_installed`, `not_signed_in` or `unavailable`.
+    /// `ready`, `blocked`, `not_installed`, `not_signed_in` or `unavailable`.
     status: String,
     detail: String,
     usage: Vec<UsageView>,
+    /// Plain-language sign-in and billing summary.
+    billing: String,
+    /// Why the agent can't be used under the default project requirements.
+    blockers: Vec<String>,
+    /// Allowed, but worth knowing (e.g. possible extra charges).
+    warnings: Vec<String>,
+    /// How the capability claims were established: live, documented or simulated.
+    verification: String,
 }
 
 fn status_of(availability: &Availability) -> (String, String) {
@@ -63,45 +74,97 @@ fn status_of(availability: &Availability) -> (String, String) {
     }
 }
 
-#[tauri::command]
-pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentStatusView>> {
-    let codex_availability = state.codex.availability().await;
-    let usage = if codex_availability == Availability::Available {
-        state
-            .codex
-            .read_usage()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|r| {
-                Some(UsageView {
-                    window: r.window,
-                    percent: r.used_percent?,
-                    resets_at: r.resets_at,
-                })
-            })
-            .collect()
+fn billing_summary(assurance: &Assurance) -> String {
+    match &assurance.billing {
+        BillingAssurance::SubscriptionVerified { overage, .. } => {
+            let plan = match &assurance.auth {
+                AuthMethod::Subscription { plan: Some(p) } => format!(" ({p})"),
+                _ => String::new(),
+            };
+            let extra = match overage {
+                OverageRisk::NotDetected => "no extra charges detected",
+                OverageRisk::Possible { .. } => "extra charges possible",
+                OverageRisk::Unknown { .. } => "extra charges can't be ruled out",
+            };
+            format!("Subscription sign-in verified{plan}; {extra}")
+        }
+        BillingAssurance::PaidUsage { reason } => format!("Would be billed per use: {reason}"),
+        BillingAssurance::Unverified { reason } => format!("Billing not verified: {reason}"),
+        BillingAssurance::NotApplicable => "Simulated agent".into(),
+    }
+}
+
+/// Status of one agent: availability, then (if installed and signed in)
+/// sign-in/billing assurance and eligibility under the default project
+/// requirements.
+async fn agent_status(
+    adapter: &dyn AgentAdapter,
+    name: &str,
+    experimental: bool,
+    usage: Vec<UsageView>,
+    workspace: &Path,
+) -> AgentStatusView {
+    let availability = adapter.availability().await;
+    let (mut status, detail) = status_of(&availability);
+    let caps = &adapter.descriptor().capabilities;
+    let (billing, blockers, warnings) = if availability == Availability::Available {
+        let assurance = adapter.assurance(workspace).await;
+        let eligibility = evaluate(caps, &assurance, &SecurityRequirements::default());
+        if !eligibility.is_eligible() {
+            status = "blocked".into();
+        }
+        (
+            billing_summary(&assurance),
+            eligibility.blockers,
+            eligibility.warnings,
+        )
     } else {
-        Vec::new()
+        (String::new(), Vec::new(), Vec::new())
     };
-    let (status, detail) = status_of(&codex_availability);
-    let codex = AgentStatusView {
-        id: state.codex.id().to_string(),
-        name: "Codex".into(),
-        experimental: false,
+    AgentStatusView {
+        id: adapter.id().to_string(),
+        name: name.into(),
+        experimental,
         status,
         detail,
         usage,
-    };
-    let (status, detail) = status_of(&state.claude.availability().await);
-    let claude = AgentStatusView {
-        id: state.claude.id().to_string(),
-        name: "Claude Code".into(),
-        experimental: true,
-        status,
-        detail,
-        usage: Vec::new(),
-    };
+        billing,
+        blockers,
+        warnings,
+        verification: format!("{:?}", caps.verification).to_lowercase(),
+    }
+}
+
+#[tauri::command]
+pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentStatusView>> {
+    // Without a project, sign-in is checked from the home folder; each task
+    // re-checks inside its own project folder before running.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let usage = state
+        .codex
+        .read_usage()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            Some(UsageView {
+                window: r.window,
+                percent: r.used_percent?,
+                resets_at: r.resets_at,
+            })
+        })
+        .collect();
+    let codex = agent_status(state.codex.as_ref(), "Codex", false, usage, &home).await;
+    let claude = agent_status(
+        state.claude.as_ref(),
+        "Claude Code",
+        true,
+        Vec::new(),
+        &home,
+    )
+    .await;
     Ok(vec![codex, claude])
 }
 
@@ -149,16 +212,21 @@ fn require_project(state: &AppState, project_id: &str) -> CmdResult<ProjectRecor
         .map_err(|_| "That project no longer exists.".to_owned())
 }
 
-fn create_project_record(state: &AppState, name: &str, root: &str) -> CmdResult<ProjectRecord> {
-    let path = open_folder(state, root)?;
+fn project_name(name: &str, folder: &Path) -> CmdResult<String> {
     let name = validate::text("Project name", name, validate::MAX_NAME_CHARS, false)?;
-    let name = if name.is_empty() {
-        path.file_name()
+    Ok(if name.is_empty() {
+        folder
+            .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Project".into())
     } else {
-        name.trim().to_owned()
-    };
+        name
+    })
+}
+
+fn create_project_record(state: &AppState, name: &str, root: &str) -> CmdResult<ProjectRecord> {
+    let path = open_folder(state, root)?;
+    let name = project_name(name, &path)?;
     let id = state
         .store
         .create_named_project(&path, &name)
@@ -211,6 +279,8 @@ pub struct TaskView {
     state: String,
     agent: Option<String>,
     created_at: i64,
+    /// Operation ledger (ADR 0007): what ran, and how certain its outcome is.
+    operations: Vec<continuum_core::operation::OperationSummary>,
 }
 
 #[derive(Serialize)]
@@ -239,6 +309,14 @@ pub fn project_detail(state: State<'_, AppState>, project_id: String) -> CmdResu
     let id = ProjectId::new(project_id.clone());
     let project = state.store.project(&id).map_err(text)?;
     let tasks = state.store.tasks_for_project(&id).map_err(text)?;
+    let mut operations = std::collections::HashMap::new();
+    for task in &tasks {
+        let summaries = state
+            .orchestrator
+            .operation_summaries(&task.id)
+            .map_err(text)?;
+        operations.insert(task.id.clone(), summaries);
+    }
     let mut events = Vec::new();
     for task in &tasks {
         for stored in state.store.events(&task.id).map_err(text)? {
@@ -292,6 +370,7 @@ pub fn project_detail(state: State<'_, AppState>, project_id: String) -> CmdResu
                 state: t.state.to_string(),
                 agent: t.current_agent.as_ref().map(ToString::to_string),
                 created_at: t.created_at,
+                operations: operations.remove(&t.id).unwrap_or_default(),
             })
             .collect(),
         memory,
@@ -382,7 +461,10 @@ pub fn send_message(
         subtasks: vec![Subtask {
             id: "request".into(),
             title: request,
-            idempotent: true,
+            // A free-form request can do anything (migrations, pushes,
+            // deployments). Repeating it after an interruption needs the
+            // user's decision; it is never assumed safe.
+            idempotent: false,
         }],
         preferred_agents: preferred,
     };
@@ -452,7 +534,7 @@ pub async fn preview_import(path: String) -> CmdResult<Vec<ImportPreview>> {
     let conversations = tauri::async_runtime::spawn_blocking(move || read_export(&path))
         .await
         .map_err(text)?
-        .map_err(text)?;
+        .map_err(|e| format!("This export can't be imported: {e}."))?;
     Ok(conversations
         .into_iter()
         .enumerate()
@@ -479,28 +561,35 @@ pub async fn import_chats(
     let conversations = tauri::async_runtime::spawn_blocking(move || read_export(&path))
         .await
         .map_err(text)?
-        .map_err(text)?;
+        .map_err(|e| format!("This export can't be imported: {e}. Nothing was imported."))?;
     let chosen = validate::import_selection(&indices, conversations.len())?;
-    let project = create_project_record(&state, &name, &root)?;
-    for index in chosen {
-        let Some(c) = conversations.get(index) else {
-            continue;
-        };
-        let title = format!("{} chat: {}", c.source.label(), c.title);
-        // Imported text is untrusted third-party data: it is stored as
-        // reference material, and only sent to agents if the user allows it.
-        state
-            .store
-            .add_memory_with_sharing(
-                &project.id,
-                "imported_chat",
-                &title,
-                &c.transcript(),
-                c.source.label(),
-                share,
-            )
-            .map_err(text)?;
-    }
+    // Validate the folder and name before writing anything.
+    let folder = open_folder(&state, &root)?;
+    let name = project_name(&name, &folder)?;
+    // Imported text is untrusted third-party data: it is stored as reference
+    // material and only sent to agents if the user allows it. Project and
+    // memories are written in one transaction, so a failure leaves nothing.
+    let entries = chosen.into_iter().map(|index| {
+        let c = conversations
+            .get(index)
+            .ok_or_else(|| "The selection doesn't match the export file.".to_owned())?;
+        Ok::<_, String>(NewMemory {
+            kind: "imported_chat".into(),
+            title: format!("{} chat: {}", c.source.label(), c.title),
+            body: c.transcript(),
+            source: c.source.label().into(),
+            shared: share,
+        })
+    });
+    let id = state
+        .store
+        .create_project_with_memories(&folder, &name, entries)
+        .map_err(|failure| match failure {
+            ImportFailure::Entry(message) => format!("Nothing was imported: {message}"),
+            ImportFailure::Store(e) => format!("Nothing was imported: {e}"),
+        })?;
+    save_snapshot(&state, &id, &folder);
+    let project = state.store.project(&id).map_err(text)?;
     Ok(project_view(&project))
 }
 

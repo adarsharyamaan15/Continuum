@@ -127,5 +127,12 @@ pub trait AgentAdapter: Send + Sync {
         Assurance::unverified("this adapter has no supported billing check")
     }
 
+    /// Like [`AgentAdapter::assurance`] but never served from a cache. The
+    /// orchestrator calls this immediately before starting work, so execution
+    /// never relies on a stale sign-in or billing check.
+    async fn assurance_fresh(&self, workspace: &Path) -> Assurance {
+        self.assurance(workspace).await
+    }
+
     async fn start(&self, request: ExecutionRequest) -> Result<AgentRun, AdapterError>;
 }

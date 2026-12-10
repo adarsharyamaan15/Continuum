@@ -15,7 +15,7 @@ Continuum is an early alpha. Implemented features do not imply verification acro
 
 - Reconcile Claude's integration block with current provider terms before enabling execution; verify stream events, permissions, and live cross-provider handoff.
 - Add CLI version compatibility checks and clearer update guidance.
-- Verify real Codex usage-limit failures and mid-turn interruption behavior.
+- Verify real Codex usage-limit failures, partial writes after mid-turn interruption, and restart recovery with real Codex (cancellation of a running command is verified).
 - Route Claude approval requests through Continuum where supported.
 - Validate imports with real exports; explore importing Codex sessions through supported interfaces.
 
@@ -23,12 +23,12 @@ Continuum is an early alpha. Implemented features do not imply verification acro
 
 - Agent-proposed multi-step plans for proactive handoff within a desktop request.
 - Quota scheduling with freshness, reset times, reserves, and anti-thrashing behavior.
-- An operation ledger and verification before retrying external side effects.
+- Operation ledger: implemented for Codex and mocks with a recovery gate ([ADR 0007](adr/0007-operation-ledger.md)). Next: verify it against real interrupted Codex commands, cover more provider item types, and evaluate provider-level enforcement (none is used today).
 - Context budgeting benchmarks and role-based routing.
 
 ## Isolation and product coverage
 
-- Per-execution worktrees with reconciliation and conflict handling.
+- Per-execution worktrees with reconciliation and conflict handling (design proposed: [ADR 0006](adr/0006-per-execution-worktrees.md)).
 - Explicit reporting of skipped snapshot files and incremental hashing.
 - Windows process supervision, Cursor integration, and signed distribution builds.
 - Frontend automated tests, project removal, and retention controls.

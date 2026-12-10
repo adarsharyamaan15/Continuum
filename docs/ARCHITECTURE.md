@@ -38,7 +38,43 @@ An `AgentRun` is a pair of channels plus a completion handle:
 - `control`: `ControlSignal`s in (graceful stop, cancel, approval decision, ack).
 - `completion`: returns an `ExecutionSafety` verdict after process termination, quiescence checks, and file reconciliation. A timeout or uncertain verdict blocks workspace transfer.
 
-Adapters declare their `Capabilities` (graceful stop, approvals, telemetry kind) up front. The orchestrator never assumes a capability that was not declared.
+### Provider capability matrix and eligibility
+
+Each adapter declares a `ProviderCapabilities` entry (`core::capability`):
+- integration status (permitted, unconfirmed, prohibited) and the evidence behind it;
+- how sign-in can be checked;
+- quota telemetry, streaming, interruption and graceful stop;
+- write confinement (OS sandbox, permission system, in-process fenced, none);
+- how escalations are handled (routed to the user, denied, auto-approved);
+- whether in-workspace changes are auto-approved;
+- execution modes;
+- whether the entry was verified live, taken from docs, or simulated.
+
+`assurance(workspace)` reports sign-in and billing through supported provider interfaces only. The default implementation reports *unverified*, which makes the agent ineligible.
+
+During selection, the orchestrator evaluates each available agent against the project's `SecurityRequirements` (project settings key `security`, safe defaults):
+- billing must be a verified subscription sign-in;
+- the integration must be permitted;
+- writes must be confined (at least by a permission system);
+- escalations must be controlled.
+
+A handoff is also refused if the replacement would weaken the outgoing agent's guarantees (write confinement, escalation control, approval of workspace edits, billing assurance), unless the project sets `allow_weaker_handoff`. The reasons for each candidate appear in the `agent_selection` event and in the UI.
+
+Selection may use a cached check (Codex probes are cached for 30 s). Immediately before an agent starts, the orchestrator calls `assurance_fresh` (never cached) and re-evaluates eligibility. If the agent no longer qualifies, it is skipped with an `eligibility_changed` event.
+
+### Approval reuse
+
+Adapters attach an `ApprovalContext` to each approval request: provider, working directory, sandbox mode, and a digest of the agent's environment (names plus hashed values, never raw values). The orchestrator adds a digest of the project's security requirements. It drops the context entirely if the request claims a provider other than the agent asking. The context key is stored with the decision (`approvals.context_key`, migration v4). Reuse rules are documented in [SECURITY.md](SECURITY.md) (commitment 7).
+
+| | Codex | Claude Code |
+|---|---|---|
+| Integration | Permitted (OpenAI app-server documentation) | **Unconfirmed: blocked** |
+| Sign-in check | `account/read` + `account/rateLimits/read` (credits) | `claude auth status` (`authMethod`, `apiProvider`) |
+| Write confinement | OS sandbox (`workspace-write`) | Claude Code permission system |
+| Escalations | Routed to the user | Denied in `-p` mode |
+| Workspace edits | Auto-approved inside sandbox | Auto-approved (`acceptEdits`) |
+| Interruption | Protocol (`turn/interrupt`) | Signal |
+| Evidence | Live | Documented |
 
 ## Task lifecycle
 
@@ -64,7 +100,16 @@ Running ──limit reached / crash / stream closed──▶ Interrupted ──�
 startup: any in-flight state ──recover_after_restart──▶ Interrupted ──run_task──▶ same path
 ```
 
-The interrupted subtask (started, not completed) is recorded. Idempotent subtasks are redone by the next agent. Non-idempotent ones require user approval first.
+The interrupted subtask (started, not completed) is recorded. Only subtasks explicitly marked idempotent are redone without asking; anything else (including every desktop request, and any subtask the spec doesn't describe) requires user approval first.
+
+### Operation ledger and recovery gate (ADR 0007, implemented for Codex)
+
+Adapters report significant operations (commands, file changes, tool calls) as `AgentEvent::Operation` lifecycle events. The orchestrator stores them in an append-only ledger (`operations`, `operation_events`), correlated by task, run, agent, provider session and provider item id, so duplicate and out-of-order reports land on one record. State is derived by folding events, keeping five dimensions apart: lifecycle, authorization, side-effect scope (from the sandbox the provider *reported*; patterns only raise it), outcome certainty, and replay hints (display only).
+
+- Codex approval requests are recorded **before** the decision, so before the operation can run. Sandboxed commands are only seen at `item/started`, after they began.
+- When a run ends, and at startup, still-open operations are closed as `interrupted` with an unknown outcome.
+- **Gate (enforced):** before any agent starts, and before a task is reported complete, every operation whose outcome is unknown (unless provably read-only), or partial with scope beyond the project, needs a user decision bound to that operation id. "Keep paused" pauses the task.
+- **Advisory:** checkpoints and the next agent's prompt list uncertain and completed operations. Nothing prevents an agent from running an equivalent command again; the ledger does not provide exactly-once execution.
 
 ### Safety rules enforced by the engine
 
@@ -74,7 +119,7 @@ The interrupted subtask (started, not completed) is recorded. Idempotent subtask
 | Switching to an unavailable agent | Selection checks availability and quota assessment on every switch; the reason for each candidate is logged. |
 | Duplicate execution | Per-task runner claim (`UPDATE … WHERE runner IS NULL`); completed subtasks are never sent again; `subtask_completions` primary key. |
 | Simultaneous writes | Single-holder fenced lease; writes serialized under one lock; revocation bumps the epoch. |
-| Repeated external side effects | Commands carry `external_side_effect`; interrupted non-idempotent subtasks need approval before retry. |
+| Repeated external side effects | Operation ledger: uncertain outcomes block resumption until the user reviews them (per operation); interrupted subtasks not marked idempotent need approval before retry. No exactly-once guarantee. |
 | No eligible agent | Checkpoint, then `Paused` with a reason per candidate. Resumable later. |
 | Fabricated telemetry | Only `Confirmed` readings or warnings trigger proactive handoff; `Unknown` is a distinct assessment. |
 

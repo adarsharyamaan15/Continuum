@@ -15,7 +15,7 @@
 4. **No shell injection.** Every external process (`git`, agent CLIs) is spawned with an argument vector, never through a shell. Paths are arguments, not interpolated strings.
 5. **Workspace confinement.** All in-process writes go through `Workspace::resolve`, which rejects absolute paths, `..`, `.` components and symlinks that escape the root. Continuum stores its own state outside the user's workspace.
 6. **One writer at a time.** Fenced leases: a stopped or terminated agent's handle is rejected even if it is still held ([ADR 0002](adr/0002-fenced-workspace-leases.md)).
-7. **Approvals belong to the user.** Decisions are task-scoped at most, recorded with who asked and who decided, and reused only for identical actions. Different arguments are a different action.
+7. **Approvals belong to the user.** Decisions are task-scoped at most and recorded with who asked, who decided, and the execution context. A remembered approval is reused only for the identical action (exact command text, no normalisation) **in an identical context**: same provider, working directory, sandbox mode, environment digest and project security policy. Requests with an unknown context are answered but never remembered. Remembered *denials* apply to the identical action in any context. See `crates/orchestrator/src/permissions.rs`.
 8. **Tamper-evident history.** Events, transitions and checkpoints are append-only at the database level. Checkpoints carry a digest.
 9. **Honest telemetry.** Mock data is labelled everywhere. Unknown usage is never shown as a number.
 
@@ -36,11 +36,38 @@
 - Codex rejects a thread reporting a model provider other than `openai`. Continuum does not read provider configuration or credential files directly.
 - Subscription authentication is not a guarantee against extra charges. Credit telemetry may indicate overage risk; missing data remains unknown. Default project requirements warn about possible or unknown overage.
 
+## Provider eligibility
+
+- Signed in is not the same as permitted. An agent runs only if its integration is confirmed as permitted, its billing is a verified subscription sign-in, its writes are confined, and it doesn't auto-approve escalations (see the capability matrix in [ARCHITECTURE.md](ARCHITECTURE.md)).
+- A handoff never silently moves work to an agent with weaker guarantees; the project must opt in with `allow_weaker_handoff`.
+- Adapters without a supported billing check are ineligible by default (fail closed).
+- Claude Code execution is blocked twice: by eligibility, and by the adapter itself (`ClaudeCodeAdapter::start` refuses while the integration is unconfirmed).
+- Not yet covered: provider settings that can't be read through a supported interface (e.g. Claude extra-usage settings). Overage is reported as possible or unknown, never as "none" without evidence.
+
 ## Secret redaction
 
 - `continuum-core::redact` runs **before** events, memory entries and checkpoints are written, and before live events reach the window. The log is append-only, so redacting later would be too late.
 - It covers private keys, Anthropic/OpenAI/Stripe/GitHub/AWS/Slack/Google keys, JWTs, bearer tokens, `key=value` style secrets and passwords in URLs.
 - It is pattern-based and best-effort. It will miss secrets in unknown formats. Retention controls (pruning old events) are not implemented yet.
+
+## Import resource limits
+
+Exports are untrusted files. Every limit is enforced while reading, and nothing is extracted to disk (`crates/context-engine/src/import.rs`, `ImportLimits`):
+
+| Resource | Limit |
+|---|---|
+| File on disk (`.zip` / `.json`) | 1 GiB |
+| Archive entries | 50,000 |
+| Decompressed `conversations.json` | 512 MiB, counted while decompressing (archive metadata is not trusted) |
+| Conversations | 100,000 |
+| Messages per conversation | 50,000 |
+| ChatGPT tree nodes followed | 200,000 (cycles terminate) |
+| JSON nesting | 128 levels (`serde_json` parser limit) |
+| Message / transcript / title text | 100,000 / 2,000,000 / 300 characters, truncated with a visible marker |
+
+- Symlink, directory, absolute-path and `..` entries are refused, and so is more than one `conversations.json`.
+- Only that one entry is ever decompressed, and the JSON is parsed one conversation at a time.
+- The project and all its imported memories are written in a single transaction, so a failed import leaves no partial records. No temporary files are created.
 
 ## Imported conversations are untrusted
 
@@ -70,9 +97,15 @@
 | `project_detail`, `handoff_text` | Read-only; the project must exist. Handoff text includes shared memory only. |
 | `agents_status`, `list_projects` | No input. |
 
-## Retry limitations
+## Retry limitations and the operation ledger
 
-The engine requires approval before retrying subtasks marked non-idempotent. The desktop currently marks each request as idempotent, and there is no operation ledger for external side effects. Retry protection therefore does not guarantee that external actions will occur only once.
+- Desktop requests are created as **not** idempotent, so retrying an interrupted request needs the user's approval. Subtasks the spec doesn't describe are never assumed idempotent.
+- The operation ledger (ADR 0007) records commands, file changes and tool calls reported by Codex. It **blocks resumption** (and completion) while any operation's outcome is unknown, or partial and either beyond the project folder or in a step that will be redone, until the user reviews that specific operation. A review is invalidated by later evidence and never transfers to another run's operation.
+- Limits:
+  - **Provider reports only:** the ledger only knows what the provider reports. Sandboxed Codex commands are seen only after they start; work done inside scripts, subprocesses, hooks or MCP servers is invisible.
+  - **Pattern matching:** command patterns (e.g. `git push`, `terraform apply`) can only raise the assessed risk; an unrecognised command is never treated as safe.
+  - **Sandbox evidence:** scope "project folder only" relies on the sandbox policy Codex reports and on Codex enforcing it. Continuum does not verify that enforcement.
+  - **No exactly-once guarantee:** nothing prevents an agent from repeating an equivalent operation, and external actions are not guaranteed to happen only once.
 
 ## Reporting vulnerabilities
 

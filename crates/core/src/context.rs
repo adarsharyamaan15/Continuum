@@ -29,6 +29,9 @@ pub struct ContextPackage {
     /// earlier task summaries, changes made outside Continuum).
     #[serde(default)]
     pub project_memory: Vec<MemoryNote>,
+    /// Operation ledger summaries (ADR 0007).
+    #[serde(default)]
+    pub operations: Vec<crate::operation::OperationSummary>,
 }
 
 /// One entry of project memory included in a context package.
@@ -96,6 +99,26 @@ impl ContextPackage {
             &mut out,
             "Unresolved problems",
             self.unresolved_problems.iter().cloned(),
+        );
+        section(
+            &mut out,
+            "Operations with an uncertain outcome (verify their effect before continuing; never repeat them blindly)",
+            self.operations
+                .iter()
+                .filter(|o| o.certainty != crate::operation::Certainty::Confirmed)
+                .map(|o| format!("`{}` by {}: outcome {}", o.subject, o.agent, o.certainty_label())),
+        );
+        section(
+            &mut out,
+            "Operations already completed (do not repeat unless the task requires it)",
+            self.operations
+                .iter()
+                .filter(|o| {
+                    o.certainty == crate::operation::Certainty::Confirmed
+                        && o.lifecycle == crate::operation::Lifecycle::Completed
+                        && o.scope != crate::operation::Scope::None
+                })
+                .map(|o| format!("`{}` by {}", o.subject, o.agent)),
         );
         section(
             &mut out,
@@ -218,6 +241,7 @@ mod tests {
                     body: "Use TypeScript.".into(),
                 },
             ],
+            operations: vec![],
         };
         let prompt = pkg.render_prompt();
         let user_at = prompt.find("Notes from the user").expect("user section");

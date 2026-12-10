@@ -7,14 +7,19 @@ use continuum_agents::{AgentAdapter, AgentRegistry, AgentRun, Availability, Exec
 use continuum_checkpoint::{
     self as checkpoint, BuildInput, Checkpoint, CheckpointReason, ObservedEvent, ValidationReport,
 };
+use continuum_core::operation::{
+    needs_resolution, OperationEvent, OperationObservation, OperationSummary,
+};
 use continuum_core::{
-    generate_id, AcceptanceCriterion, ActionClass, AgentEvent, AgentId, ApprovalId,
-    ApprovalRequest, CheckpointId, Clock, ContextPackage, ControlSignal, Decision, ExecutionSafety,
-    GrantScope, MemoryNote, ProjectId, QuotaSignal, StopReason, Subtask, SubtaskId, TaskId,
-    TaskSpec, TaskState, TelemetrySource,
+    generate_id, AcceptanceCriterion, ActionClass, AgentEvent, AgentId, ApprovalContext,
+    ApprovalId, ApprovalRequest, CheckpointId, Clock, ContextPackage, ControlSignal, Decision,
+    ExecutionSafety, GrantScope, MemoryNote, ProjectId, QuotaSignal, StopReason, Subtask,
+    SubtaskId, TaskId, TaskSpec, TaskState, TelemetrySource,
 };
 use continuum_quota::{QuotaAssessment, QuotaConfig, QuotaEngine};
-use continuum_storage::{EventSource, Store, StoreError, TaskRecord};
+use continuum_storage::{
+    EventSource, OperationRecord, OperationReport, Store, StoreError, TaskRecord,
+};
 use continuum_supervisor::{reap_orphaned_group, ProcessIdentity, TerminationPolicy};
 use continuum_workspace::{Workspace, WorkspaceError};
 use serde::Serialize;
@@ -270,6 +275,11 @@ impl Orchestrator {
                 "restart_detected",
                 json!({ "previous_state": previous, "stale_runner_claims_cleared": cleared }),
             )?;
+            self.close_open_operations(
+                &id,
+                None,
+                "the app restarted before the provider reported this operation finished",
+            )?;
         }
         // Agent processes from before the crash may still be running. Find
         // and stop them now rather than waiting for the user to resume.
@@ -431,6 +441,13 @@ impl Orchestrator {
             ws.quarantine(&reason)?;
             return self.halt_unsafe(task_id, &mut state, &reason);
         }
+        // No run of this task is live (we hold the runner claim), so any
+        // operation still open was abandoned: its outcome is unknown.
+        self.close_open_operations(
+            task_id,
+            None,
+            "found unfinished when the task resumed; no completion was ever reported",
+        )?;
 
         match state {
             s if s.is_terminal() => return Ok(terminal_outcome(s)),
@@ -475,6 +492,14 @@ impl Orchestrator {
                 return self.finish_cancelled(task_id, &ws, &mut state);
             }
             let task = self.store.task(task_id)?;
+            // Recovery gate (ADR 0007): nothing continues while an operation
+            // with an uncertain outcome is unreviewed.
+            if let Some(outcome) = self
+                .operation_gate(&task, &ws, &mut state, &mut cancel)
+                .await?
+            {
+                return Ok(outcome);
+            }
             let pending = self.pending_subtasks(&task)?;
             if pending.is_empty() {
                 return self.verify(task_id, &ws, &mut state);
@@ -505,6 +530,24 @@ impl Orchestrator {
             };
 
             let agent_id = adapter.id().clone();
+            // Selection may have used a cached sign-in/billing check. Re-check
+            // with a fresh one immediately before starting, and never start
+            // under an assurance that no longer meets the project's rules.
+            let fresh = adapter.assurance_fresh(&task.project_root).await;
+            let eligibility = continuum_core::capability::evaluate(
+                &adapter.descriptor().capabilities,
+                &fresh,
+                &self.security_requirements(&task),
+            );
+            if !eligibility.is_eligible() {
+                self.system_event(
+                    task_id,
+                    "eligibility_changed",
+                    json!({ "agent": agent_id, "blockers": eligibility.blockers }),
+                )?;
+                excluded.insert(agent_id);
+                continue;
+            }
             let context = self.context_for(&task, &ws, state)?;
             let lease = ws.acquire(&agent_id)?;
             let writer = ws.writer(lease.clone());
@@ -526,6 +569,13 @@ impl Orchestrator {
                 writer,
             };
 
+            // Correlates ledger records with this one execution.
+            let run_id = generate_id("run");
+            self.system_event(
+                task_id,
+                "run_started",
+                json!({ "agent": agent_id, "run": run_id }),
+            )?;
             let run = match adapter.start(request).await {
                 Ok(run) => run,
                 Err(e) => {
@@ -547,6 +597,7 @@ impl Orchestrator {
                     &ws,
                     &adapter,
                     run,
+                    &run_id,
                     &mut state,
                     &mut cancel,
                     &excluded,
@@ -573,6 +624,15 @@ impl Orchestrator {
                             TaskState::Checkpointing,
                             "agent finished before reaching the handoff boundary",
                         )?;
+                    }
+                    // A task is not reported done while an operation it ran
+                    // has an unreviewed, uncertain outcome.
+                    let task = self.store.task(task_id)?;
+                    if let Some(outcome) = self
+                        .operation_gate(&task, &ws, &mut state, &mut cancel)
+                        .await?
+                    {
+                        return Ok(outcome);
                     }
                     return self.verify(task_id, &ws, &mut state);
                 }
@@ -664,6 +724,7 @@ impl Orchestrator {
         ws: &Arc<Workspace>,
         adapter: &Arc<dyn AgentAdapter>,
         run: AgentRun,
+        run_id: &str,
         state: &mut TaskState,
         cancel: &mut watch::Receiver<bool>,
         excluded: &HashSet<AgentId>,
@@ -676,6 +737,8 @@ impl Orchestrator {
         let agent_id = adapter.id().clone();
         let simulated = adapter.descriptor().simulated;
         let mut handoff: Option<(String, Instant)> = None;
+        // Which subtask each reported operation belongs to.
+        let mut current_subtask: Option<SubtaskId> = None;
         let mut cancel_deadline: Option<Instant> = None;
         let mut cancel_closed = false;
         let mut force_terminate = false;
@@ -723,7 +786,11 @@ impl Orchestrator {
                     };
                     self.record_agent_event(&task.id, &agent_id, simulated, &event)?;
                     match event {
+                        AgentEvent::SubtaskStarted { subtask } => current_subtask = Some(subtask),
                         AgentEvent::SubtaskCompleted { subtask } => {
+                            if current_subtask.as_ref() == Some(&subtask) {
+                                current_subtask = None;
+                            }
                             if !self.store.record_subtask_completion(&task.id, &subtask, &agent_id)? {
                                 self.system_event(
                                     &task.id,
@@ -740,10 +807,21 @@ impl Orchestrator {
                                 .await?;
                             let _ = control.send(reply).await;
                         }
+                        AgentEvent::Operation { observation, event } => {
+                            self.record_operation(task, run_id, &agent_id, current_subtask.as_ref(), &observation, &event)?;
+                        }
                         AgentEvent::ApprovalRequested { request } => {
                             let resume_to = *state;
+                            // Recorded before the decision, so before it can run.
+                            let operation = match &request.operation {
+                                Some(o) => Some(self.record_operation(task, run_id, &agent_id, current_subtask.as_ref(), o, &OperationEvent::Requested)?),
+                                None => None,
+                            };
                             match self.handle_approval(task, &agent_id, &request, state, cancel).await? {
                                 Some(decision) => {
+                                    if let Some(id) = &operation {
+                                        self.store.append_operation_event(id, &OperationEvent::AuthorizationDecided { decision })?;
+                                    }
                                     if *state == TaskState::AwaitingApproval {
                                         self.advance(&task.id, state, resume_to, "approval resolved")?;
                                     }
@@ -793,6 +871,15 @@ impl Orchestrator {
         if force_terminate {
             self.system_event(&task.id, "agent_terminated", json!({ "agent": agent_id }))?;
         }
+        // Whatever the provider never reported as finished has an unknown
+        // outcome, however the run ended.
+        self.close_open_operations(
+            &task.id,
+            Some(run_id),
+            &format!(
+                "the {agent_id} run ended before the provider reported this operation finished"
+            ),
+        )?;
         if safety.is_safe() {
             self.system_event(&task.id, "execution_released", json!({ "agent": agent_id }))?;
         }
@@ -926,6 +1013,12 @@ impl Orchestrator {
         state: &mut TaskState,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Option<Decision>> {
+        // The request as it will be stored and shown: its context completed
+        // with the project's policy, or dropped if it can't be trusted.
+        let request = &ApprovalRequest {
+            context: self.effective_context(task, Some(agent), request),
+            ..request.clone()
+        };
         if let Some(decision) = self.standing_decision(task, agent, request)? {
             return Ok(Some(decision));
         }
@@ -954,7 +1047,10 @@ impl Orchestrator {
         request: &ApprovalRequest,
     ) -> Result<Option<Decision>> {
         let records = self.store.approvals(&task.id)?;
-        let Some(decision) = permissions::standing_decision(&records, &request.action) else {
+        let context_key = request.context.as_ref().and_then(ApprovalContext::key);
+        let Some(decision) =
+            permissions::standing_decision(&records, &request.action, context_key.as_deref())
+        else {
             return Ok(None);
         };
         self.store.record_approval(
@@ -966,6 +1062,7 @@ impl Orchestrator {
             GrantScope::Once,
             "grant",
             Some(agent),
+            context_key.as_deref(),
         )?;
         self.system_event(
             &task.id,
@@ -975,7 +1072,11 @@ impl Orchestrator {
                 "request_id": request.id,
                 "action": request.action.describe(),
                 "decision": decision,
-                "why": "the user already decided this for the whole task",
+                "why": if decision == Decision::Deny {
+                    "you refused this action earlier in this task"
+                } else {
+                    "you approved this exact action, in this exact context, earlier in this task"
+                },
             }),
         )?;
         Ok(Some(decision))
@@ -998,6 +1099,11 @@ impl Orchestrator {
             scope,
             "user",
             agent,
+            request
+                .context
+                .as_ref()
+                .and_then(ApprovalContext::key)
+                .as_deref(),
         )?;
         self.system_event(
             &task.id,
@@ -1042,18 +1148,26 @@ impl Orchestrator {
             return self.pause_invalid(task_id, state, &report).map(Some);
         }
         if let Some(interrupted) = &cp.interrupted_subtask {
-            let idempotent = task
-                .spec
-                .subtask(interrupted)
-                .map_or(true, |s| s.idempotent);
+            let idempotent = task.spec.subtask(interrupted).is_some_and(|s| s.idempotent);
             if !idempotent {
                 let request = ApprovalRequest {
                     id: ApprovalId::new(generate_id("appr")),
                     action: ActionClass::RetryNonIdempotentSubtask {
                         subtask: interrupted.clone(),
                     },
-                    rationale: "the subtask was interrupted part-way and may have external effects"
-                        .into(),
+                    rationale: self.retry_rationale(&task, interrupted)?,
+                    context: Some(ApprovalContext {
+                        provider: AgentId::new("continuum"),
+                        working_directory: task.project_root.display().to_string(),
+                        sandbox: "orchestrator".into(),
+                        environment: "not-applicable".into(),
+                        policy: String::new(),
+                    }),
+                    operation: None,
+                };
+                let request = ApprovalRequest {
+                    context: self.effective_context(&task, None, &request),
+                    ..request
                 };
                 let decision = match self.standing_decision_without_agent(&task, &request)? {
                     Some(d) => d,
@@ -1077,9 +1191,8 @@ impl Orchestrator {
                 }
             }
         }
-        if cp.pending_subtasks.is_empty() {
-            return self.verify(task_id, ws, state).map(Some);
-        }
+        // The caller's loop runs the operation gate, then either verifies
+        // (nothing pending) or starts the next agent.
         self.advance(
             task_id,
             state,
@@ -1095,7 +1208,241 @@ impl Orchestrator {
         request: &ApprovalRequest,
     ) -> Result<Option<Decision>> {
         let records = self.store.approvals(&task.id)?;
-        Ok(permissions::standing_decision(&records, &request.action))
+        let context_key = request.context.as_ref().and_then(ApprovalContext::key);
+        Ok(permissions::standing_decision(
+            &records,
+            &request.action,
+            context_key.as_deref(),
+        ))
+    }
+
+    /// Completes an approval context with the project's policy digest. Returns
+    /// `None` (never reusable) if the request has no context, or if it claims a
+    /// provider other than the agent that actually asked.
+    fn effective_context(
+        &self,
+        task: &TaskRecord,
+        agent: Option<&AgentId>,
+        request: &ApprovalRequest,
+    ) -> Option<ApprovalContext> {
+        let mut context = request.context.clone()?;
+        if let Some(agent) = agent {
+            if &context.provider != agent {
+                return None;
+            }
+        }
+        context.policy = self.policy_digest(task);
+        Some(context)
+    }
+
+    /// Records one ledger event. Returns the operation id.
+    fn record_operation(
+        &self,
+        task: &TaskRecord,
+        run_id: &str,
+        agent: &AgentId,
+        subtask: Option<&SubtaskId>,
+        observation: &OperationObservation,
+        event: &OperationEvent,
+    ) -> Result<String> {
+        let digest = operation_digest(observation);
+        let root = task.project_root.display().to_string();
+        let id = self.store.record_operation(OperationReport {
+            task: &task.id,
+            run: run_id,
+            agent,
+            subtask: subtask.map(SubtaskId::as_str),
+            observation,
+            workspace_root: &root,
+            context_digest: &digest,
+            event,
+        })?;
+        Ok(id)
+    }
+
+    /// Ledger summaries for checkpoints, prompts and the UI, with the same
+    /// review rule the recovery gate applies.
+    pub fn operation_summaries(&self, task_id: &TaskId) -> Result<Vec<OperationSummary>> {
+        let completed = self.completed_subtask_ids(task_id)?;
+        Ok(self
+            .store
+            .operations(task_id)?
+            .iter()
+            .map(|op| {
+                OperationSummary::new(
+                    &op.id,
+                    op.agent.as_str(),
+                    &op.observation,
+                    &op.state(),
+                    op.subtask.as_deref(),
+                    redo_pending(&completed, op),
+                )
+            })
+            .collect())
+    }
+
+    fn completed_subtask_ids(&self, task_id: &TaskId) -> Result<HashSet<String>> {
+        Ok(self
+            .store
+            .completed_subtasks(task_id)?
+            .into_iter()
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect())
+    }
+
+    /// Closes every still-open operation (of one run, or of the whole task)
+    /// as interrupted: no provider report means the outcome is unknown.
+    fn close_open_operations(
+        &self,
+        task_id: &TaskId,
+        run: Option<&str>,
+        reason: &str,
+    ) -> Result<()> {
+        for op in self.store.operations(task_id)? {
+            if run.is_some_and(|r| r != op.run) || !op.state().lifecycle.is_open() {
+                continue;
+            }
+            self.store.append_operation_event(
+                &op.id,
+                &OperationEvent::Interrupted {
+                    reason: reason.to_owned(),
+                },
+            )?;
+            self.system_event(
+                task_id,
+                "operation_interrupted",
+                json!({ "operation": op.id, "subject": op.observation.subject, "agent": op.agent, "why": reason }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Why a retry needs approval, listing what the interrupted subtask
+    /// already ran (a retry may run it again).
+    fn retry_rationale(&self, task: &TaskRecord, subtask: &SubtaskId) -> Result<String> {
+        let ran: Vec<String> = self
+            .store
+            .operations(&task.id)?
+            .iter()
+            .filter(|op| op.subtask.as_deref() == Some(subtask.as_str()))
+            .map(|op| format!("`{}` ({:?})", op.observation.subject, op.state().certainty))
+            .collect();
+        let mut out = "The subtask was interrupted part-way. Redoing it is not known to be safe: anything it already did may happen again.".to_owned();
+        if !ran.is_empty() {
+            out.push_str(&format!(" It had already run: {}.", ran.join(", ")));
+        }
+        Ok(out)
+    }
+
+    /// The recovery gate. Every operation whose outcome is uncertain (and
+    /// whose scope isn't provably read-only) must be reviewed by the user
+    /// before any agent continues. A decision applies to that one operation
+    /// only. Returns `Some` if the task must stop here.
+    async fn operation_gate(
+        &self,
+        task: &TaskRecord,
+        ws: &Arc<Workspace>,
+        state: &mut TaskState,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Option<TaskOutcome>> {
+        let completed = self.completed_subtask_ids(&task.id)?;
+        for op in self.store.operations(&task.id)? {
+            let op_state = op.state();
+            let redo = redo_pending(&completed, &op);
+            if !needs_resolution(&op_state, redo) {
+                continue;
+            }
+            let summary = OperationSummary::new(
+                &op.id,
+                op.agent.as_str(),
+                &op.observation,
+                &op_state,
+                op.subtask.as_deref(),
+                redo,
+            );
+            let redo_subtask = redo
+                .then(|| op.subtask.clone().map(SubtaskId::new))
+                .flatten();
+            let authorizes = match &redo_subtask {
+                Some(id) => format!(
+                    "Continuing lets the next agent redo subtask `{id}`, which may run this again and duplicate whatever it already did."
+                ),
+                None if redo => "Continuing lets the next agent carry on, and it may run this again.".to_owned(),
+                None => "Continuing lets work carry on. Continuum won't re-run this itself, but an agent may still run something similar.".to_owned(),
+            };
+            let request = ApprovalRequest {
+                id: ApprovalId::new(generate_id("appr")),
+                action: ActionClass::ResumeAfterUncertainOperation {
+                    operation: op.id.clone(),
+                    subject: op.observation.subject.clone(),
+                    redo_subtask,
+                },
+                rationale: format!(
+                    "Continuum can't tell whether this finished or what it changed. {authorizes} Your answer records that you checked; it doesn't prove what happened and doesn't prevent duplicates.\n{}",
+                    summary.explain()
+                ),
+                // Bound to this operation's recorded context.
+                context: Some(ApprovalContext {
+                    provider: AgentId::new("continuum"),
+                    working_directory: task.project_root.display().to_string(),
+                    sandbox: "orchestrator".into(),
+                    environment: op.context_digest.clone(),
+                    policy: String::new(),
+                }),
+                operation: Some(Box::new(op.observation.clone())),
+            };
+            let request = ApprovalRequest {
+                context: self.effective_context(task, None, &request),
+                ..request
+            };
+            self.system_event(
+                &task.id,
+                "operation_review_requested",
+                json!({ "operation": op.id, "subject": op.observation.subject, "certainty": op_state.certainty, "scope": op_state.scope }),
+            )?;
+            let user = tokio::select! {
+                decision = self.resolver.resolve(&task.id, &request) => Some(decision),
+                _ = wait_for_cancel(cancel) => None,
+            };
+            let Some(user) = user else {
+                return self.finish_cancelled(&task.id, ws, state).map(Some);
+            };
+            // Never remembered beyond this operation.
+            self.record_user_decision(task, None, &request, user.decision, GrantScope::Once)?;
+            self.store.append_operation_event(
+                &op.id,
+                &OperationEvent::Resolved {
+                    decision: user.decision,
+                },
+            )?;
+            if user.decision == Decision::Deny {
+                let reason = format!(
+                    "paused: `{}` has an uncertain outcome and you chose to check it first",
+                    op.observation.subject
+                );
+                let task = self.store.task(&task.id)?;
+                self.save_checkpoint(
+                    &task,
+                    ws,
+                    *state,
+                    CheckpointReason::Blocked {
+                        reason: reason.clone(),
+                    },
+                    false,
+                )?;
+                self.advance(&task.id, state, TaskState::Paused, reason.clone())?;
+                return Ok(Some(TaskOutcome::Paused { reason }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Digest of the project's security requirements: changing them
+    /// invalidates remembered approvals.
+    fn policy_digest(&self, task: &TaskRecord) -> String {
+        let requirements = self.security_requirements(task);
+        let bytes = serde_json::to_vec(&requirements).unwrap_or_default();
+        format!("sha256:{}", continuum_workspace::sha256_hex(&bytes))
     }
 
     fn count_handoff(
@@ -1494,6 +1841,7 @@ impl Orchestrator {
             workspace: ws,
             previous_agent: current.current_agent,
             now: self.clock.now_ms(),
+            operations: self.operation_summaries(&task.id)?,
         }))
     }
 
@@ -1622,6 +1970,25 @@ impl Orchestrator {
         )?;
         Ok(())
     }
+}
+
+/// Identifies an operation's recorded context (kind, subject, working
+/// directory, sandbox evidence). Not an idempotency key for anything external.
+fn operation_digest(observation: &OperationObservation) -> String {
+    let material = json!({
+        "kind": observation.kind,
+        "subject": observation.subject,
+        "cwd": observation.cwd,
+        "sandbox": observation.sandbox,
+    });
+    let bytes = serde_json::to_vec(&material).unwrap_or_default();
+    format!("sha256:{}", continuum_workspace::sha256_hex(&bytes))
+}
+
+/// Whether the subtask an operation ran in will be redone: it isn't
+/// complete, or the operation isn't attributed to a subtask.
+fn redo_pending(completed: &HashSet<String>, op: &OperationRecord) -> bool {
+    op.subtask.as_ref().map_or(true, |s| !completed.contains(s))
 }
 
 fn terminal_outcome(state: TaskState) -> TaskOutcome {

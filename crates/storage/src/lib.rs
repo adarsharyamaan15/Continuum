@@ -9,10 +9,12 @@
 //! - State transitions are compare-and-set (`WHERE state = ?from`) and are
 //!   validated against the state machine before they are written.
 
+mod operations;
 mod projects;
 mod schema;
 
-pub use projects::{MemoryRecord, ProjectRecord};
+pub use operations::{OperationRecord, OperationReport};
+pub use projects::{ImportFailure, MemoryRecord, NewMemory, ProjectRecord};
 
 use continuum_core::{
     generate_id, AgentId, ApprovalId, CheckpointId, Clock, Decision, GrantScope, Millis, ProjectId,
@@ -125,6 +127,8 @@ pub struct ApprovalRecord {
     pub origin: String,
     pub agent: Option<AgentId>,
     pub at: Millis,
+    /// Canonical execution context (see `ApprovalContext::key`), if known.
+    pub context_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -643,10 +647,11 @@ impl Store {
         scope: GrantScope,
         origin: &str,
         agent: Option<&AgentId>,
+        context_key: Option<&str>,
     ) -> Result<()> {
         self.conn()?.execute(
-            "INSERT INTO approvals (task_id, request_id, action_json, action_key, decision, scope, origin, agent_id, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO approvals (task_id, request_id, action_json, action_key, decision, scope, origin, agent_id, at, context_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 task.as_str(),
                 request_id.as_str(),
@@ -656,7 +661,8 @@ impl Store {
                 enum_str(&scope)?,
                 origin,
                 agent.map(AgentId::as_str),
-                self.now()
+                self.now(),
+                context_key
             ],
         )?;
         Ok(())
@@ -665,7 +671,7 @@ impl Store {
     pub fn approvals(&self, task: &TaskId) -> Result<Vec<ApprovalRecord>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT request_id, action_json, action_key, decision, scope, origin, agent_id, at
+            "SELECT request_id, action_json, action_key, decision, scope, origin, agent_id, at, context_key
              FROM approvals WHERE task_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![task.as_str()], |r| {
@@ -678,11 +684,13 @@ impl Store {
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (request_id, action, action_key, decision, scope, origin, agent, at) = row?;
+            let (request_id, action, action_key, decision, scope, origin, agent, at, context_key) =
+                row?;
             out.push(ApprovalRecord {
                 request_id: ApprovalId::new(request_id),
                 action: serde_json::from_str(&action)?,
@@ -692,6 +700,7 @@ impl Store {
                 origin,
                 agent: agent.map(AgentId::new),
                 at,
+                context_key,
             });
         }
         Ok(out)
@@ -839,5 +848,86 @@ mod tests {
         };
         let s = Store::open(&path, clock).expect("reopen");
         assert_eq!(s.task(&t).expect("task").state, TaskState::Preparing);
+    }
+
+    /// A database as the published v3 release left it (synthetic data),
+    /// upgraded by opening it with the current code.
+    #[test]
+    fn a_v3_database_upgrades_preserving_tasks_approvals_and_checkpoints() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("old.db");
+        let checkpoint = serde_json::json!({ "schema_version": 1, "checkpoint_id": "cp_old", "objective": "demo" });
+        {
+            let conn = Connection::open(&path).expect("open");
+            schema::migrate_to(&conn, 3).expect("v3");
+            let spec = serde_json::to_string(&spec()).expect("spec");
+            conn.execute_batch(&format!(
+                "INSERT INTO projects (id, root, created_at, name, settings_json) VALUES ('p1', '/tmp/x', 1, 'Old', '{{}}');
+                 INSERT INTO tasks (id, project_id, objective, spec_json, state, created_at, updated_at)
+                     VALUES ('t1', 'p1', 'demo', '{spec}', 'paused', 1, 2);
+                 INSERT INTO task_transitions (task_id, from_state, to_state, reason, at) VALUES ('t1', 'queued', 'preparing', 'start', 1);
+                 INSERT INTO approvals (task_id, request_id, action_json, action_key, decision, scope, origin, agent_id, at)
+                     VALUES ('t1', 'appr_1', '{{\"kind\":\"run_command\",\"program\":\"cargo\",\"args\":[\"test\"]}}',
+                             '{{\"kind\":\"run_command\",\"program\":\"cargo\",\"args\":[\"test\"]}}', 'approve', 'task', 'user', 'codex', 3);
+                 INSERT INTO checkpoints (id, task_id, reason, payload_json, digest, valid, issues_json, at)
+                     VALUES ('cp_old', 't1', 'blocked', '{checkpoint}', 'abc', 1, '[]', 4);
+                 INSERT INTO memory (project_id, kind, title, body, source, at, shared) VALUES ('p1', 'note', 'n', 'b', 'user', 5, 0);"
+            ))
+            .expect("seed");
+        }
+        let store = Store::open(&path, Arc::new(ManualClock::new(10))).expect("upgrade");
+        let version: i64 = store
+            .conn()
+            .expect("conn")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, i64::try_from(schema::LATEST).expect("fits"));
+        let task = TaskId::new("t1");
+        assert_eq!(store.task(&task).expect("task").state, TaskState::Paused);
+        assert_eq!(store.transitions(&task).expect("transitions").len(), 1);
+        let approvals = store.approvals(&task).expect("approvals");
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].decision, Decision::Approve);
+        assert!(
+            approvals[0].context_key.is_none(),
+            "a legacy approval has no context, so it is never reusable"
+        );
+        let checkpoints = store.checkpoints(&task).expect("checkpoints");
+        assert_eq!(checkpoints[0].payload, checkpoint);
+        assert!(
+            !store.memory(&ProjectId::new("p1")).expect("memory")[0].shared,
+            "sharing choice kept"
+        );
+        // The new ledger works for the old task, and history stays protected.
+        let observation = continuum_core::operation::OperationObservation {
+            session: None,
+            item: Some("i".into()),
+            kind: continuum_core::operation::OperationKind::Command,
+            subject: "ls".into(),
+            cwd: None,
+            sandbox: None,
+            hints: vec![],
+            paths: vec![],
+        };
+        store
+            .record_operation(OperationReport {
+                task: &task,
+                run: "r",
+                agent: &AgentId::new("codex"),
+                subtask: None,
+                observation: &observation,
+                workspace_root: "/tmp/x",
+                context_digest: "d",
+                event: &continuum_core::operation::OperationEvent::Started,
+            })
+            .expect("ledger");
+        assert!(store
+            .conn()
+            .expect("conn")
+            .execute("DELETE FROM checkpoints", [])
+            .is_err());
+        // Opening again is a no-op.
+        drop(store);
+        Store::open(&path, Arc::new(ManualClock::new(11))).expect("reopen");
     }
 }

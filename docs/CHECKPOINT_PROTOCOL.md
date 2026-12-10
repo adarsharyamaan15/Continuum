@@ -41,6 +41,7 @@ Source of truth: `crates/checkpoint-engine/src/lib.rs`. Example: [`protocols/che
 | `recommended_next_action` | string | Derived deterministically: redo the interrupted subtask, or start the next pending one, or verify. |
 | `last_event_seq` | int | Highest event included. |
 | `contains_simulated_data` | bool | |
+| `operations` | list | Operation ledger summaries (ADR 0007): subject, agent, lifecycle, authorization, certainty, scope with evidence, notes, `needs_decision`. Optional: absent in checkpoints written before it existed (read as empty), and omitted when empty, so those checkpoints re-serialize to identical bytes and keep their digest. Each summary also carries `subtask` and `redo_pending` (both optional). Operations needing a decision are also listed in `unresolved_problems` and change `recommended_next_action`. |
 
 ## Validation
 

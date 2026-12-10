@@ -64,6 +64,9 @@ textarea { resize: vertical; }
 .status-dot.ready { background: var(--ok); }
 .status-dot.not_signed_in, .status-dot.unavailable { background: var(--warn); }
 .status-dot.not_installed { background: #555b68; }
+.status-dot.blocked { background: var(--bad); }
+.billing { color: var(--text); opacity: .85; line-height: 1.4; }
+.blocker { color: #ffb4a8; line-height: 1.4; }
 .tag { font-size: 9px; text-transform: uppercase; color: var(--warn); border: 1px solid #5a4a1f; border-radius: 4px; padding: 0 4px; margin-left: 4px; font-weight: 500; }
 .hint { line-height: 1.4; }
 .usage { display: flex; flex-direction: column; gap: 3px; }
@@ -114,6 +117,13 @@ textarea { resize: vertical; }
 
 .approval { margin: 0 18px 10px; background: #251f38; border: 1px solid #4a3f7a; border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .approval input { width: auto; margin-right: 6px; }
+.approval ul, .operations ul { margin: 4px 0 0; padding-left: 18px; }
+.operations { margin: 4px 0; display: flex; flex-direction: column; gap: 4px; }
+.operation { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+.operation.needs { border-color: #a8742a; }
+.operation summary { cursor: pointer; font-size: 13px; }
+.approval.review { border-color: #a8742a; background: #2a2116; }
+.review-subject { margin: 6px 0; word-break: break-all; }
 
 .composer { border-top: 1px solid var(--line); padding: 12px 18px 14px; display: flex; flex-direction: column; gap: 8px; }
 .composer textarea { min-height: 70px; max-height: 240px; }

@@ -7,6 +7,7 @@ import {
   type Approval,
   type EngineEvent,
   type MemoryItem,
+  type OperationInfo,
   type Project,
   type ProjectDetail,
 } from "./api";
@@ -186,7 +187,16 @@ function AgentsPanel({ agents, onRefresh }: { agents: AgentStatus[] | null; onRe
             </span>
             <span className={`status-dot ${a.status}`} title={a.detail} />
           </div>
-          <div className="muted tiny">{a.status === "ready" ? "Ready" : a.detail}</div>
+          <div className="muted tiny">
+            {a.status === "ready" ? "Ready" : a.status === "blocked" ? "Blocked" : a.detail}
+          </div>
+          {a.billing && <div className="tiny billing">{a.billing}</div>}
+          {a.blockers.map((b) => (
+            <div key={b} className="tiny blocker">{b}</div>
+          ))}
+          {a.warnings.map((w) => (
+            <div key={w} className="tiny muted">Note: {w}</div>
+          ))}
           {a.usage.map((u) => (
             <div key={u.window} className="usage">
               <div className="bar">
@@ -313,7 +323,12 @@ function ProjectScreen(props: ProjectScreenProps) {
           }} />
 
           {approvals.map((a) => (
-            <ApprovalCard key={a.request_id} approval={a} onAnswered={() => props.onApprovalAnswered(a.request_id)} />
+            <ApprovalCard
+              key={a.request_id}
+              approval={a}
+              operations={props.detail.tasks.flatMap((t) => t.operations)}
+              onAnswered={() => props.onApprovalAnswered(a.request_id)}
+            />
           ))}
 
           <div className="composer">
@@ -334,7 +349,7 @@ function ProjectScreen(props: ProjectScreenProps) {
                     <option key={a.id} value={a.id}>
                       {a.name}
                       {a.experimental ? " (experimental)" : ""}
-                      {a.status !== "ready" ? ` · ${a.detail.toLowerCase()}` : ""}
+                      {a.status === "blocked" ? " · blocked" : a.status !== "ready" ? ` · ${a.detail.toLowerCase()}` : ""}
                     </option>
                   ))}
                 </select>
@@ -411,6 +426,7 @@ function Conversation({ detail, onResume }: { detail: ProjectDetail; onResume: (
                 {item.detail && <div className="detail">{item.detail}</div>}
               </div>
             ))}
+            <Operations operations={task.operations} />
             {task.state === "completed" && <div className="line success">Done.</div>}
             {task.state === "failed" && <div className="line error">This didn't finish. Progress is saved.</div>}
             {task.state === "cancelled" && <div className="line info">Stopped by you. Progress is saved.</div>}
@@ -433,22 +449,146 @@ function Conversation({ detail, onResume }: { detail: ProjectDetail; onResume: (
   );
 }
 
-function ApprovalCard({ approval, onAnswered }: { approval: Approval; onAnswered: () => void }) {
-  const [remember, setRemember] = useState(true);
+const SCOPE_LABEL: Record<OperationInfo["scope"], string> = {
+  none: "read-only",
+  workspace: "project folder only",
+  local_system: "this computer",
+  external: "outside this computer",
+  unknown: "unknown reach",
+};
+
+const CERTAINTY_LABEL: Record<OperationInfo["certainty"], string> = {
+  confirmed: "finished",
+  partial: "failed or stopped part-way",
+  unknown: "outcome unknown",
+};
+
+/** The operation ledger for one task: anything not plainly finished is listed with its evidence. */
+function Operations({ operations }: { operations: OperationInfo[] }) {
+  const notable = operations.filter((o) => o.certainty !== "confirmed" || o.scope === "external");
+  if (notable.length === 0) return null;
+  return (
+    <div className="operations">
+      <div className="small"><strong>Operations to be aware of</strong></div>
+      {notable.map((o) => (
+        <details key={o.id} className={o.needs_decision ? "operation needs" : "operation"}>
+          <summary>
+            <code>{o.subject}</code> · {CERTAINTY_LABEL[o.certainty]} · {SCOPE_LABEL[o.scope]}
+            {o.needs_decision && " · needs your check"}
+            {o.redo_pending && o.certainty !== "confirmed" && " · its step will be redone"}
+          </summary>
+          <ul className="small muted">
+            {[...o.evidence, ...o.notes].map((line, i) => <li key={i}>{line}</li>)}
+            <li>By {o.agent}; lifecycle {o.lifecycle.replace(/_/g, " ")}; authorization {o.authorization.replace(/_/g, " ")}.</li>
+          </ul>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Asks the user to check an operation whose outcome Continuum can't establish.
+ * States exactly what "Continue" authorizes, and what it does not prove.
+ */
+function OperationReviewCard({
+  approval,
+  operations,
+  onAnswered,
+}: {
+  approval: Approval;
+  operations: OperationInfo[];
+  onAnswered: () => void;
+}) {
+  const op = operations.find((o) => o.id === approval.operation_id);
+  const answer = (approve: boolean) => void api.answerApproval(approval.request_id, approve, false).then(onAnswered);
+  const fallback = approval.rationale.split("\n");
+  return (
+    <div className="approval review">
+      <div>
+        <strong>Check this before Continuum goes on</strong>
+        {op ? (
+          <>
+            <div className="review-subject">
+              <code>{op.subject}</code>
+            </div>
+            <div className="small">
+              Outcome: <strong>{CERTAINTY_LABEL[op.certainty]}</strong> · Could reach: <strong>{SCOPE_LABEL[op.scope]}</strong> · Run
+              by {op.agent}
+            </div>
+            <div className="small muted">What Continuum knows:</div>
+            <ul className="muted small">
+              {[...op.evidence, ...op.notes].map((line, i) => <li key={i}>{line}</li>)}
+            </ul>
+          </>
+        ) : (
+          <ul className="muted small">
+            {fallback.map((line, i) => <li key={i}>{line.replace(/^- /, "")}</li>)}
+          </ul>
+        )}
+        <div className="small">
+          <strong>If you continue:</strong>{" "}
+          {op?.redo_pending && op.subtask
+            ? `the next agent will redo the step "${op.subtask}", which may run this again and repeat whatever it already did.`
+            : op?.redo_pending
+              ? "the next agent carries on and may run this again."
+              : "work carries on. Continuum won't re-run this itself, but an agent may still run something similar."}
+        </div>
+        <div className="small muted">
+          Continuing only records that you checked. It doesn't confirm what actually happened (outside this computer included),
+          and it doesn't prevent duplicates. If anything about this operation changes later, you'll be asked again.
+        </div>
+      </div>
+      <div className="row gap">
+        <button className="primary" onClick={() => answer(true)}>
+          Continue: I've checked the outcome
+        </button>
+        <button onClick={() => answer(false)}>Keep paused</button>
+      </div>
+    </div>
+  );
+}
+
+function ApprovalCard({
+  approval,
+  operations,
+  onAnswered,
+}: {
+  approval: Approval;
+  operations: OperationInfo[];
+  onAnswered: () => void;
+}) {
+  const [remember, setRemember] = useState(approval.reusable);
+  if (approval.kind === "operation_review") {
+    return <OperationReviewCard approval={approval} operations={operations} onAnswered={onAnswered} />;
+  }
   const answer = async (approve: boolean) => {
-    await api.answerApproval(approval.request_id, approve, remember);
+    await api.answerApproval(approval.request_id, approve, approval.reusable && remember);
     onAnswered();
   };
   return (
     <div className="approval">
       <div>
         <strong>Permission needed:</strong> {approval.action}
+        {approval.working_directory && <div className="muted small">in {approval.working_directory}</div>}
         {approval.rationale && <div className="muted small">{approval.rationale}</div>}
       </div>
-      <label className="small">
-        <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember for the
-        rest of this task, whichever agent asks
-      </label>
+      {approval.reusable ? (
+        <label className="small">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember for this
+          task, for this exact action by the same agent in the same folder and settings
+        </label>
+      ) : approval.kind === "retry" ? (
+        <div className="muted small">
+          This applies only to this interruption. Allowing it lets the next agent redo the step from the start, so anything
+          it already did may happen again.
+        </div>
+      ) : (
+        <div className="muted small">
+          This decision applies only to this request: Continuum couldn't establish where it would run, so it won't be
+          reused.
+        </div>
+      )}
       <div className="row gap">
         <button className="primary" onClick={() => void answer(true)}>Allow</button>
         <button onClick={() => void answer(false)}>Deny</button>

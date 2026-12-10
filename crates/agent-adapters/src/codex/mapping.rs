@@ -3,6 +3,11 @@
 
 use crate::process::excerpt;
 use continuum_core::capability::{Assurance, AuthMethod, BillingAssurance, OverageRisk};
+use continuum_core::operation::{
+    pattern_risk, FinishStatus, OperationEvent, OperationKind, OperationObservation,
+    SandboxEvidence, Scope,
+};
+use continuum_core::ApprovalContext;
 use continuum_core::{
     ActionClass, AgentEvent, Millis, Provenance, TelemetrySource, UsageWindowReading,
 };
@@ -107,7 +112,9 @@ pub fn events_for_item(item: &Value) -> Vec<AgentEvent> {
                 args: Vec::new(),
                 exit_code,
                 output_excerpt: excerpt(output, 1500),
-                external_side_effect: false,
+                // Raised by recognisable patterns only; `false` means "not
+                // recognised", never "known to be local".
+                external_side_effect: matches!(pattern_risk(command), Some((Scope::External, _))),
             }]
         }
         "plan" => item
@@ -123,9 +130,180 @@ pub fn events_for_item(item: &Value) -> Vec<AgentEvent> {
     }
 }
 
+/// The sandbox Codex reports it actually applied to a thread (the
+/// `thread/start` response's `sandbox`), as opposed to what was requested.
+/// `None` if the response has no recognisable policy.
+pub fn sandbox_evidence(thread_response: &Value) -> Option<SandboxEvidence> {
+    let sandbox = thread_response.get("sandbox")?;
+    let policy = sandbox.get("type").and_then(Value::as_str)?.to_owned();
+    // `externalSandbox` reports network as a string; anything but a boolean
+    // stays unknown.
+    let network_access = sandbox.get("networkAccess").and_then(Value::as_bool);
+    let network_access = match (policy.as_str(), network_access) {
+        // The schema defaults these to `false` when omitted.
+        ("workspaceWrite" | "readOnly", None) => Some(false),
+        (_, n) => n,
+    };
+    let writable_roots = sandbox
+        .get("writableRoots")
+        .and_then(Value::as_array)
+        .map(|roots| {
+            roots
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(SandboxEvidence {
+        policy,
+        network_access,
+        writable_roots,
+    })
+}
+
+/// The ledger observation for a thread item that is a significant operation
+/// (command, file change, MCP tool call). `None` for other items.
+pub fn operation_for_item(
+    item: &Value,
+    thread: &str,
+    sandbox: Option<&SandboxEvidence>,
+) -> Option<OperationObservation> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let id = item.get("id").and_then(Value::as_str).map(str::to_owned);
+    let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+    let (kind, subject, paths, hints) = match kind {
+        "commandExecution" => {
+            let hints = item
+                .get("commandActions")
+                .and_then(Value::as_array)
+                .map(|actions| {
+                    actions
+                        .iter()
+                        .filter_map(|a| a.get("type").and_then(Value::as_str))
+                        .map(|t| format!("Codex's best-effort parsing: {t}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                OperationKind::Command,
+                text("command").unwrap_or_else(|| "(command not reported)".into()),
+                Vec::new(),
+                hints,
+            )
+        }
+        "fileChange" => {
+            let paths: Vec<String> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|c| c.get("path").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let subject = if paths.is_empty() {
+                "file change (paths not reported)".to_owned()
+            } else {
+                format!("change {}", paths.join(", "))
+            };
+            (OperationKind::FileChange, subject, paths, Vec::new())
+        }
+        "mcpToolCall" => {
+            let hints = match item.get("readOnlyHint").and_then(Value::as_bool) {
+                Some(true) => vec!["the tool declares itself read-only (advisory)".to_owned()],
+                _ => Vec::new(),
+            };
+            (
+                OperationKind::ToolCall,
+                format!(
+                    "tool {}/{}",
+                    text("server").unwrap_or_else(|| "?".into()),
+                    text("tool").unwrap_or_else(|| "?".into())
+                ),
+                Vec::new(),
+                hints,
+            )
+        }
+        _ => return None,
+    };
+    Some(OperationObservation {
+        session: Some(thread.to_owned()),
+        item: id,
+        kind,
+        subject,
+        cwd: text("cwd"),
+        sandbox: sandbox.cloned(),
+        hints,
+        paths,
+    })
+}
+
+/// The terminal ledger event for a completed item, from its reported
+/// status. `inProgress` (or anything unrecognised) yields `None`, which
+/// leaves the outcome unknown.
+pub fn finish_for_item(item: &Value) -> Option<OperationEvent> {
+    let status = item.get("status").and_then(Value::as_str)?;
+    let exit_code = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok());
+    let status = match status {
+        "completed" => FinishStatus::Completed,
+        "failed" => FinishStatus::Failed,
+        "declined" => FinishStatus::Declined,
+        _ => return None,
+    };
+    Some(OperationEvent::Finished { status, exit_code })
+}
+
+/// The ledger observation for an approval request, which Codex sends before
+/// the operation runs. Uses the item id so later item reports correlate.
+pub fn operation_for_approval(
+    method: &str,
+    params: &Value,
+    sandbox: Option<&SandboxEvidence>,
+) -> Option<OperationObservation> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
+    let (kind, subject) = match method {
+        "item/commandExecution/requestApproval" => (OperationKind::Command, text("command")?),
+        "item/fileChange/requestApproval" => (
+            OperationKind::FileChange,
+            match text("grantRoot") {
+                Some(root) => format!("write under {root}"),
+                None => "file change outside the sandbox".into(),
+            },
+        ),
+        _ => return None,
+    };
+    Some(OperationObservation {
+        session: text("threadId"),
+        item: text("itemId"),
+        kind,
+        subject,
+        cwd: text("cwd"),
+        sandbox: sandbox.cloned(),
+        hints: Vec::new(),
+        paths: Vec::new(),
+    })
+}
+
 /// How a server→client approval request maps onto Continuum's permission
-/// model. `None` means we do not support the request and will refuse it.
-pub fn approval_action(method: &str, params: &Value) -> Option<(ActionClass, String)> {
+/// model, together with the context it applies to. `None` means the request
+/// can't be identified safely and is refused.
+///
+/// - Commands keep Codex's exact command string (no normalisation) and the
+///   command's own working directory. A request without a command is refused;
+///   one without a working directory gets no context, so it can be answered
+///   but never remembered.
+/// - File changes outside the sandbox are scoped by `grantRoot`. Without it
+///   the request is tied to its item id and gets no context.
+pub fn approval_action(
+    method: &str,
+    params: &Value,
+    base: &ApprovalContext,
+) -> Option<(ActionClass, String, Option<ApprovalContext>)> {
     let reason = params
         .get("reason")
         .and_then(Value::as_str)
@@ -136,23 +314,48 @@ pub fn approval_action(method: &str, params: &Value) -> Option<(ActionClass, Str
             let command = params
                 .get("command")
                 .and_then(Value::as_str)
-                .unwrap_or("(unknown command)")
+                .filter(|c| !c.trim().is_empty())?
                 .to_owned();
+            let context = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .map(|cwd| ApprovalContext {
+                    working_directory: cwd.to_owned(),
+                    ..base.clone()
+                });
             Some((
                 ActionClass::RunCommand {
                     program: command,
                     args: Vec::new(),
                 },
                 reason,
+                context,
             ))
         }
         "item/fileChange/requestApproval" => {
-            let path = params
-                .get("grantRoot")
-                .and_then(Value::as_str)
-                .unwrap_or("files outside the sandbox")
-                .to_owned();
-            Some((ActionClass::WriteOutsideWorkspace { path }, reason))
+            match params.get("grantRoot").and_then(Value::as_str) {
+                Some(root) if !root.is_empty() => Some((
+                    ActionClass::WriteOutsideWorkspace {
+                        path: root.to_owned(),
+                    },
+                    reason,
+                    Some(base.clone()),
+                )),
+                _ => {
+                    let item = params
+                        .get("itemId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    Some((
+                        ActionClass::WriteOutsideWorkspace {
+                            path: format!("unspecified files (change {item})"),
+                        },
+                        reason,
+                        None,
+                    ))
+                }
+            }
         }
         _ => None,
     }
@@ -234,6 +437,109 @@ pub fn assurance(account: &Value, limits: Option<&Value>) -> Assurance {
 
 #[cfg(test)]
 mod tests {
+    use continuum_core::operation::{FinishStatus, OperationEvent, OperationKind};
+
+    #[test]
+    fn sandbox_evidence_comes_from_what_codex_reports() {
+        let started = serde_json::json!({
+            "sandbox": { "type": "workspaceWrite", "writableRoots": ["/w"], "networkAccess": false }
+        });
+        let e = sandbox_evidence(&started).expect("evidence");
+        assert_eq!(
+            (e.policy.as_str(), e.network_access),
+            ("workspaceWrite", Some(false))
+        );
+        assert_eq!(e.writable_roots, vec!["/w".to_owned()]);
+        // Omitted network access defaults to off for these two policies
+        // (per the schema); for an external sandbox it stays unknown.
+        let ro = sandbox_evidence(&serde_json::json!({ "sandbox": { "type": "readOnly" } }))
+            .expect("test value");
+        assert_eq!(ro.network_access, Some(false));
+        let ext = serde_json::json!({ "sandbox": { "type": "externalSandbox", "networkAccess": "enabled" } });
+        assert_eq!(
+            sandbox_evidence(&ext).expect("test value").network_access,
+            None
+        );
+        assert!(sandbox_evidence(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn items_map_to_operations_with_their_outcome() {
+        let item = serde_json::json!({
+            "type": "commandExecution", "id": "call_1", "command": "/bin/zsh -lc 'git push'",
+            "cwd": "/w", "status": "failed", "exitCode": 1,
+            "commandActions": [{ "type": "unknown", "command": "git push" }]
+        });
+        let o = operation_for_item(&item, "thread", None).expect("operation");
+        assert_eq!(
+            (o.kind, o.item.as_deref(), o.session.as_deref()),
+            (OperationKind::Command, Some("call_1"), Some("thread"))
+        );
+        assert_eq!(o.cwd.as_deref(), Some("/w"));
+        assert!(o.sandbox.is_none());
+        assert_eq!(
+            finish_for_item(&item),
+            Some(OperationEvent::Finished {
+                status: FinishStatus::Failed,
+                exit_code: Some(1)
+            })
+        );
+        let running = serde_json::json!({ "type": "commandExecution", "id": "c", "command": "x", "status": "inProgress" });
+        assert_eq!(
+            finish_for_item(&running),
+            None,
+            "in progress leaves the outcome open"
+        );
+        let change = serde_json::json!({
+            "type": "fileChange", "id": "p1", "status": "completed",
+            "changes": [{ "path": "/w/a.txt", "kind": { "type": "add" }, "diff": "" }]
+        });
+        assert_eq!(
+            operation_for_item(&change, "t", None)
+                .expect("test value")
+                .paths,
+            vec!["/w/a.txt".to_owned()]
+        );
+        let tool = serde_json::json!({ "type": "mcpToolCall", "id": "m", "server": "db", "tool": "query", "status": "completed", "readOnlyHint": true });
+        let t = operation_for_item(&tool, "t", None).expect("test value");
+        assert_eq!(t.kind, OperationKind::ToolCall);
+        assert!(!t.hints.is_empty());
+        assert!(operation_for_item(
+            &serde_json::json!({ "type": "agentMessage", "id": "x" }),
+            "t",
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn approval_requests_identify_the_operation_before_it_runs() {
+        let params = serde_json::json!({ "threadId": "t", "turnId": "u", "itemId": "call_9", "command": "npm publish", "cwd": "/w" });
+        let o = operation_for_approval("item/commandExecution/requestApproval", &params, None)
+            .expect("op");
+        assert_eq!(
+            (o.session.as_deref(), o.item.as_deref(), o.subject.as_str()),
+            (Some("t"), Some("call_9"), "npm publish")
+        );
+        let missing = serde_json::json!({ "threadId": "t", "itemId": "call_9" });
+        assert!(
+            operation_for_approval("item/commandExecution/requestApproval", &missing, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recognised_external_commands_are_flagged() {
+        let item = serde_json::json!({ "type": "commandExecution", "id": "c", "command": "cargo publish", "status": "completed", "exitCode": 0 });
+        assert!(matches!(
+            events_for_item(&item).first(),
+            Some(AgentEvent::CommandExecuted {
+                external_side_effect: true,
+                ..
+            })
+        ));
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -338,11 +644,22 @@ mod tests {
         assert!(!format!("{a:?}").contains("email"));
     }
 
+    fn base() -> ApprovalContext {
+        ApprovalContext {
+            provider: "codex".into(),
+            working_directory: "/work/app".into(),
+            sandbox: "workspace-write".into(),
+            environment: "sha256:e".into(),
+            policy: String::new(),
+        }
+    }
+
     #[test]
-    fn maps_approval_requests() {
-        let (action, _) = approval_action(
+    fn maps_approval_requests_with_their_context() {
+        let (action, _, context) = approval_action(
             "item/commandExecution/requestApproval",
-            &json!({ "command": "npm install", "reason": "needs network" }),
+            &json!({ "command": "npm install", "cwd": "/work/app/web", "reason": "needs network" }),
+            &base(),
         )
         .expect("supported");
         assert_eq!(
@@ -352,6 +669,40 @@ mod tests {
                 args: vec![]
             }
         );
-        assert!(approval_action("item/tool/requestUserInput", &json!({})).is_none());
+        assert_eq!(context.expect("context").working_directory, "/work/app/web");
+        assert!(approval_action("item/tool/requestUserInput", &json!({}), &base()).is_none());
+    }
+
+    #[test]
+    fn unidentifiable_requests_are_refused_or_never_remembered() {
+        // No command: refused outright (it would otherwise collapse many
+        // different commands into one remembered approval).
+        assert!(
+            approval_action("item/commandExecution/requestApproval", &json!({}), &base()).is_none()
+        );
+        assert!(approval_action(
+            "item/commandExecution/requestApproval",
+            &json!({ "command": "  " }),
+            &base()
+        )
+        .is_none());
+        // No working directory / no grant root: answerable, never reusable.
+        let (_, _, ctx) = approval_action(
+            "item/commandExecution/requestApproval",
+            &json!({ "command": "ls" }),
+            &base(),
+        )
+        .expect("ok");
+        assert!(ctx.is_none());
+        let (action, _, ctx) = approval_action(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "i1" }),
+            &base(),
+        )
+        .expect("ok");
+        assert!(ctx.is_none());
+        assert!(
+            matches!(action, ActionClass::WriteOutsideWorkspace { path } if path.contains("i1"))
+        );
     }
 }

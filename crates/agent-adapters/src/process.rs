@@ -159,3 +159,104 @@ pub fn process_started_event(
         command: command.to_owned(),
     }
 }
+
+/// Variables that change between shells without changing what a command can
+/// do. They are left out of the environment digest.
+const VOLATILE_ENV_VARS: &[&str] = &[
+    "_",
+    "SHLVL",
+    "PWD",
+    "OLDPWD",
+    "TERM_SESSION_ID",
+    "SECURITYSESSIONID",
+];
+
+/// Digest of the environment an agent process receives (after billing
+/// variables are removed and PATH is set). Each value is hashed separately,
+/// so the digest never contains or reveals raw values such as secrets, yet
+/// any change to a variable produces a different digest.
+pub fn environment_digest(executable: &Path) -> String {
+    let mut vars: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    digest_of(&mut vars, executable)
+}
+
+fn digest_of(vars: &mut std::collections::BTreeMap<String, String>, executable: &Path) -> String {
+    for name in BILLING_ENV_VARS.iter().chain(VOLATILE_ENV_VARS) {
+        vars.remove(*name);
+    }
+    vars.insert(
+        "PATH".into(),
+        child_path(executable).to_string_lossy().into_owned(),
+    );
+    let mut material = String::new();
+    for (name, value) in vars.iter() {
+        material.push_str(name);
+        material.push('=');
+        material.push_str(&continuum_workspace::sha256_hex(value.as_bytes()));
+        material.push('\n');
+    }
+    format!(
+        "sha256:{}",
+        continuum_workspace::sha256_hex(material.as_bytes())
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn environment_digest_tracks_changes_without_revealing_values() {
+        let exe = Path::new("/usr/bin/true");
+        let a = digest_of(
+            &mut env(&[("HOME", "/h"), ("SECRET_TOKEN", "hunter2hunter2")]),
+            exe,
+        );
+        let same = digest_of(
+            &mut env(&[("HOME", "/h"), ("SECRET_TOKEN", "hunter2hunter2")]),
+            exe,
+        );
+        let changed = digest_of(
+            &mut env(&[("HOME", "/h"), ("SECRET_TOKEN", "different")]),
+            exe,
+        );
+        let added = digest_of(
+            &mut env(&[
+                ("HOME", "/h"),
+                ("SECRET_TOKEN", "hunter2hunter2"),
+                ("NEW", "1"),
+            ]),
+            exe,
+        );
+        assert_eq!(a, same);
+        assert_ne!(a, changed);
+        assert_ne!(a, added);
+        assert!(!a.contains("hunter2"));
+        // Shell noise and scrubbed billing variables don't matter.
+        let noisy = digest_of(
+            &mut env(&[
+                ("HOME", "/h"),
+                ("SECRET_TOKEN", "hunter2hunter2"),
+                ("SHLVL", "3"),
+                ("OPENAI_API_KEY", "sk-x"),
+            ]),
+            exe,
+        );
+        assert_eq!(a, noisy);
+    }
+}

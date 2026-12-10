@@ -631,10 +631,10 @@ async fn failed_checkpoint_validation_pauses_instead_of_handing_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permissions_are_preserved_across_handoff() {
-    // Claude asks to run `cargo test` in S3; the user approves it for the
-    // task. After the handoff, Codex asks for the same action in S5 and must
-    // not bother the user again.
+async fn approvals_do_not_carry_over_to_a_different_provider() {
+    // Claude asks to run `cargo test` in S3 and the user approves it for the
+    // task. After the handoff, Codex (a different provider, different
+    // execution context) asks for the same command: it must ask again.
     let h = harness(
         MockScript::new().with(MockTrigger::after(S3), usage(88.0)),
         MockScript::new(),
@@ -642,12 +642,12 @@ async fn permissions_are_preserved_across_handoff() {
     let outcome = h.orch.run_task(&h.task).await.expect("run");
     assert_eq!(outcome, TaskOutcome::Completed);
     assert_eq!(h.codex.log().completed, ids(&[S4, S5]));
-    assert_eq!(h.resolver.calls(), 1, "user should be asked exactly once");
-
-    let auto = system_events(&h.store, &h.task, "approval_auto_resolved");
-    assert_eq!(auto.len(), 1);
-    assert_eq!(auto[0]["agent"], MOCK_CODEX_ID);
-    assert_eq!(auto[0]["decision"], "approve");
+    assert_eq!(
+        h.resolver.calls(),
+        2,
+        "the new provider must ask the user itself"
+    );
+    assert!(system_events(&h.store, &h.task, "approval_auto_resolved").is_empty());
 
     let (_, cp, _) = checkpoint(&h.store, &h.task, "proactive_handoff");
     let cargo_test = ActionClass::RunCommand {
@@ -658,6 +658,101 @@ async fn permissions_are_preserved_across_handoff() {
         && g.decision == Decision::Approve
         && g.scope == GrantScope::Task));
     assert!(cp.pending_approvals.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remembered_approval_is_reused_by_the_same_provider_in_the_same_context() {
+    // No handoff: Claude asks for `cargo test` in S3 and again in S5.
+    let h = harness(MockScript::new(), MockScript::new());
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    assert_eq!(h.resolver.calls(), 1);
+    let auto = system_events(&h.store, &h.task, "approval_auto_resolved");
+    assert_eq!(auto.len(), 1);
+    assert_eq!(auto[0]["agent"], MOCK_CLAUDE_ID);
+    assert_eq!(auto[0]["decision"], "approve");
+}
+
+#[tokio::test]
+async fn a_legacy_approval_without_context_is_never_reused() {
+    // A task-wide approval recorded before approvals had a context (what a
+    // migrated database contains: `context_key` NULL).
+    let h = harness(MockScript::new(), MockScript::new());
+    let action = ActionClass::RunCommand {
+        program: "cargo".into(),
+        args: vec!["test".into()],
+    };
+    h.store
+        .record_approval(
+            &h.task,
+            &continuum_core::ApprovalId::new("appr_legacy"),
+            &serde_json::to_value(&action).expect("json"),
+            &action.key(),
+            Decision::Approve,
+            GrantScope::Task,
+            "user",
+            Some(&continuum_core::AgentId::new(MOCK_CLAUDE_ID)),
+            None,
+        )
+        .expect("legacy approval");
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    // Asked on the first `cargo test` despite the legacy approval; the
+    // second reuses only the new, context-bound answer.
+    assert_eq!(h.resolver.calls(), 1);
+    assert_eq!(
+        system_events(&h.store, &h.task, "approval_auto_resolved").len(),
+        1
+    );
+}
+
+/// Claude approves `cargo test` in S3, then hits its limit in S4 while
+/// Codex is unavailable, so the task pauses. Optionally the project's
+/// security policy changes. After the reset Claude resumes and asks for
+/// `cargo test` again in S5.
+async fn resume_after_pause(change_policy: bool) -> usize {
+    let h = harness(
+        MockScript::new().with(MockTrigger::during(S4), hard_limit(Some(HOUR_MS))),
+        MockScript::new(),
+    );
+    h.codex.set_availability(Availability::NotAuthenticated);
+    assert!(matches!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Paused { .. }
+    ));
+    assert_eq!(h.resolver.calls(), 1);
+    if change_policy {
+        h.store
+            .set_project_settings(
+                &h.project,
+                &serde_json::json!({ "security": { "refuse_possible_overage": true } }),
+            )
+            .expect("settings");
+    }
+    h.clock.advance(HOUR_MS + 1);
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("resume"),
+        TaskOutcome::Completed
+    );
+    h.resolver.calls()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_the_project_policy_invalidates_remembered_approvals() {
+    assert_eq!(
+        resume_after_pause(false).await,
+        1,
+        "unchanged policy: the approval is reused"
+    );
+    assert_eq!(
+        resume_after_pause(true).await,
+        2,
+        "changed policy: the user is asked again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -778,4 +873,158 @@ async fn project_memory_reaches_the_agent_and_results_are_remembered() {
         .expect("summary saved");
     assert!(summary.body.contains("src/validation.rs"));
     assert!(summary.body.contains(MOCK_CLAUDE_ID));
+}
+
+// ------------------------------------------------- capability & billing rules
+
+fn unconfirmed() -> continuum_core::capability::ProviderCapabilities {
+    continuum_core::capability::ProviderCapabilities {
+        integration: continuum_core::capability::IntegrationStatus::Unconfirmed {
+            reason: "awaiting provider confirmation".into(),
+        },
+        ..continuum_core::capability::ProviderCapabilities::simulated()
+    }
+}
+
+fn paid() -> continuum_core::capability::Assurance {
+    continuum_core::capability::Assurance {
+        auth: continuum_core::capability::AuthMethod::ApiKey,
+        billing: continuum_core::capability::BillingAssurance::PaidUsage {
+            reason: "signed in with an API key".into(),
+        },
+        notes: vec![],
+    }
+}
+
+fn selection_verdicts(store: &Store, task: &TaskId) -> Vec<String> {
+    system_events(store, task, "agent_selection")
+        .iter()
+        .flat_map(|e| {
+            e["considered"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| {
+                    format!(
+                        "{}: {}",
+                        c["agent"].as_str().unwrap_or(""),
+                        c["verdict"].as_str().unwrap_or("")
+                    )
+                })
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_with_unconfirmed_integration_is_never_selected() {
+    // Signed in is not the same as permitted: Claude is the preferred agent
+    // but its integration is unconfirmed, so Codex does all the work.
+    let h = harness(
+        MockScript::new().capabilities(unconfirmed()),
+        MockScript::new(),
+    );
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    assert_eq!(h.claude.log().runs, 0);
+    assert_eq!(h.codex.log().runs, 1);
+    assert!(selection_verdicts(&h.store, &h.task)
+        .iter()
+        .any(|v| v.starts_with(MOCK_CLAUDE_ID) && v.contains("not confirmed as permitted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paid_billing_is_refused_and_the_task_pauses_with_the_reason() {
+    let h = harness(
+        MockScript::new().assurance(paid()),
+        MockScript::new().assurance(paid()),
+    );
+    let outcome = h.orch.run_task(&h.task).await.expect("run");
+    let TaskOutcome::Paused { reason } = outcome else {
+        panic!("expected pause, got {outcome:?}");
+    };
+    assert!(reason.contains("billed per use"), "{reason}");
+    assert_eq!(
+        h.claude.log().runs + h.codex.log().runs,
+        0,
+        "no agent may run with paid billing"
+    );
+}
+
+fn strong() -> continuum_core::capability::ProviderCapabilities {
+    continuum_core::capability::ProviderCapabilities {
+        write_confinement: continuum_core::capability::WriteConfinement::OsSandbox,
+        ..continuum_core::capability::ProviderCapabilities::simulated()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_never_silently_weakens_guarantees() {
+    // Claude (OS-sandboxed) nears its limit; the only replacement (Codex) has
+    // weaker write confinement. The handoff is refused and Claude continues.
+    let h = harness(
+        MockScript::new()
+            .capabilities(strong())
+            .with(MockTrigger::after(S1), usage(90.0)),
+        MockScript::new(),
+    );
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    assert_eq!(h.codex.log().runs, 0);
+    let deferred = system_events(&h.store, &h.task, "handoff_deferred");
+    assert_eq!(deferred.len(), 1);
+    assert!(deferred[0]["detail"]
+        .as_str()
+        .expect("detail")
+        .contains("would weaken guarantees"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weaker_handoff_happens_only_when_the_project_allows_it() {
+    let h = harness(
+        MockScript::new()
+            .capabilities(strong())
+            .with(MockTrigger::after(S1), usage(90.0)),
+        MockScript::new(),
+    );
+    h.store
+        .set_project_settings(
+            &h.project,
+            &serde_json::json!({ "security": { "allow_weaker_handoff": true } }),
+        )
+        .expect("settings");
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    assert_eq!(h.claude.log().completed, ids(&[S1]));
+    assert_eq!(h.codex.log().completed, ids(&[S2, S3, S4, S5]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_never_starts_under_a_stale_billing_check() {
+    // Claude looks fine when candidates are compared, but its sign-in has
+    // switched to paid billing by the time work would start. The fresh check
+    // just before starting catches it and Codex does the work instead.
+    let h = harness(
+        MockScript::new().assurance_changes_to(paid()),
+        MockScript::new(),
+    );
+    assert_eq!(
+        h.orch.run_task(&h.task).await.expect("run"),
+        TaskOutcome::Completed
+    );
+    assert_eq!(h.claude.log().runs, 0, "never started under paid billing");
+    assert_eq!(h.codex.log().runs, 1);
+    let changed = system_events(&h.store, &h.task, "eligibility_changed");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["agent"], MOCK_CLAUDE_ID);
+    assert!(changed[0]["blockers"][0]
+        .as_str()
+        .expect("blocker")
+        .contains("billed per use"));
 }

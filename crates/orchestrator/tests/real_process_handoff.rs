@@ -91,6 +91,10 @@ impl AgentAdapter for ExternalAgent {
     async fn quota_snapshot(&self) -> Vec<QuotaSignal> {
         Vec::new()
     }
+    async fn assurance(&self, _workspace: &Path) -> continuum_core::capability::Assurance {
+        // Test agent: no provider, no billing.
+        continuum_core::capability::Assurance::simulated()
+    }
     async fn start(&self, request: ExecutionRequest) -> Result<AgentRun, AdapterError> {
         let (tx, events) = mpsc::channel(64);
         let (control, mut rx) = mpsc::channel(16);

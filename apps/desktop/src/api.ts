@@ -11,9 +11,13 @@ export interface AgentStatus {
   id: string;
   name: string;
   experimental: boolean;
-  status: "ready" | "not_installed" | "not_signed_in" | "unavailable";
+  status: "ready" | "blocked" | "not_installed" | "not_signed_in" | "unavailable";
   detail: string;
   usage: Usage[];
+  billing: string;
+  blockers: string[];
+  warnings: string[];
+  verification: string;
 }
 
 export interface Project {
@@ -23,12 +27,29 @@ export interface Project {
   agent: string;
 }
 
+export interface OperationInfo {
+  id: string;
+  agent: string;
+  kind: "command" | "file_change" | "tool_call";
+  subject: string;
+  lifecycle: string;
+  authorization: string;
+  certainty: "confirmed" | "partial" | "unknown";
+  scope: "none" | "workspace" | "local_system" | "external" | "unknown";
+  evidence: string[];
+  notes: string[];
+  subtask: string | null;
+  redo_pending: boolean;
+  needs_decision: boolean;
+}
+
 export interface TaskInfo {
   id: string;
   request: string;
   state: string;
   agent: string | null;
   created_at: number;
+  operations: OperationInfo[];
 }
 
 export interface MemoryItem {
@@ -47,6 +68,10 @@ export interface Approval {
   request_id: string;
   action: string;
   rationale: string;
+  reusable: boolean;
+  working_directory: string | null;
+  kind: "operation_review" | "retry" | "action";
+  operation_id: string | null;
 }
 
 type Json = Record<string, unknown>;

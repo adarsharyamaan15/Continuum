@@ -22,8 +22,10 @@ pub enum Signal {
     Kill,
 }
 
-/// Parses `ps -axo pid=,ppid=,pgid=,stat=,lstart=` output, skipping zombies
-/// (they have exited and cannot write).
+/// Parses `ps -A -o pid=,ppid=,pgid=,stat=,lstart=` output, skipping zombies
+/// (they have exited and cannot write). Only used on Unix; kept compilable
+/// everywhere so it stays tested.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_ps(output: &str) -> Vec<ProcessInfo> {
     output
         .lines()
@@ -69,7 +71,9 @@ mod imp {
 
     pub fn list_processes() -> io::Result<Vec<ProcessInfo>> {
         let out = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,stat=,lstart="])
+            // `-A -o` is the POSIX form, accepted by both macOS and Linux
+            // procps (BSD-style `-axo` is not portable).
+            .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
             .env("LC_ALL", "C")
             .output()?;
         if !out.status.success() {

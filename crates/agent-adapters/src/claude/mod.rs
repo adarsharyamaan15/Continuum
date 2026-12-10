@@ -60,12 +60,17 @@ pub struct ClaudeCodeAdapter {
     clock: Arc<dyn Clock>,
 }
 
-/// Why the Claude integration is blocked. Based on Anthropic's current docs
-/// (code.claude.com legal-and-compliance and headless pages, read
-/// 2026-12-09). Changing this requires written confirmation from Anthropic.
-pub const INTEGRATION_BLOCKER: &str = "Anthropic's terms say products built on the Agent SDK should use API keys, \
-and `claude -p` is documented as \"the Agent SDK via the CLI\". Whether a desktop app may launch the user's own \
-subscription-signed Claude Code is not addressed. Blocked until Anthropic confirms it in writing.";
+/// Why the Claude integration is blocked. Based on Anthropic's legal and
+/// headless documentation (read 2026-12-10). Anthropic documents conditions
+/// for running Claude Code inside products, and separately says products
+/// built on the Agent SDK should use API keys, describing `claude -p` as the
+/// Agent SDK via the CLI. Changing this needs a compliance review against
+/// those conditions or written confirmation from Anthropic.
+pub const INTEGRATION_BLOCKER: &str = "Anthropic documents conditions for running Claude Code inside products \
+(unmodified binary, each user signs in with their own credentials, no reselling or intermediating usage, \
+applicable commercial terms) and separately says Agent SDK products should use API keys, describing `claude -p` \
+as the Agent SDK via the CLI. Continuum has not been reviewed against those conditions, so Claude execution \
+stays blocked until that review is done or Anthropic confirms in writing.";
 
 impl ClaudeCodeAdapter {
     /// The capability matrix entry for Claude Code (from documentation; the
@@ -454,6 +459,67 @@ async fn invocation(
                 Some(_) => {}
                 None => return InvocationEnd::OrchestratorGone,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use continuum_core::capability::{evaluate, SecurityRequirements};
+    use continuum_core::{ContextPackage, SystemClock, TaskId};
+    use continuum_workspace::Workspace;
+
+    #[test]
+    fn claude_is_blocked_by_the_capability_matrix_even_with_a_verified_subscription() {
+        let caps = ClaudeCodeAdapter::capabilities();
+        let verified = auth::assurance_from_auth_status(
+            &serde_json::json!({ "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty" }),
+            true,
+        );
+        let e = evaluate(&caps, &verified, &SecurityRequirements::default());
+        assert!(!e.is_eligible());
+        assert!(e
+            .blockers
+            .iter()
+            .any(|b| b.contains("not confirmed as permitted")));
+    }
+
+    #[tokio::test]
+    async fn claude_refuses_to_start_while_the_integration_is_unconfirmed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ws = Workspace::open(dir.path()).expect("ws");
+        let lease = ws.acquire(&AgentId::new(CLAUDE_ID)).expect("lease");
+        let task_id = TaskId::new("t");
+        let request = ExecutionRequest {
+            task_id: task_id.clone(),
+            context: ContextPackage {
+                task_id,
+                objective: "x".into(),
+                acceptance_criteria: vec![],
+                constraints: vec![],
+                completed_subtasks: vec![],
+                pending_subtasks: vec![],
+                interrupted_subtask: None,
+                decisions: vec![],
+                modified_files: vec![],
+                known_errors: vec![],
+                unresolved_problems: vec![],
+                permission_grants: vec![],
+                previous_agent: None,
+                recommended_next_action: String::new(),
+                project_memory: vec![],
+                operations: vec![],
+            },
+            pending_subtasks: vec![],
+            writer: ws.writer(lease),
+        };
+        let adapter = ClaudeCodeAdapter::new(Arc::new(SystemClock));
+        match adapter.start(request).await {
+            Err(AdapterError::Unavailable(reason)) => {
+                assert!(reason.contains("Anthropic"), "{reason}")
+            }
+            other => panic!("expected refusal, got {:?}", other.map(|_| ())),
         }
     }
 }

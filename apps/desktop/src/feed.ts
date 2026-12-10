@@ -140,11 +140,29 @@ export function describe(ev: EngineEvent): FeedItem | null {
             text: `${agentLabel(str(d.agent))} wanted to ${str(d.action)}. You already decided this earlier (${str(d.decision)}).`,
           };
         case "approval_resolved":
+          if (str(d.action).startsWith("continue after")) {
+            return {
+              kind: "info",
+              agent: null,
+              text:
+                d.decision === "approve"
+                  ? `You checked and chose to ${str(d.action)}.`
+                  : "You kept the task paused to check that operation first.",
+            };
+          }
           return { kind: "info", agent: null, text: `You ${d.decision === "approve" ? "approved" : "denied"}: ${str(d.action)}.` };
         case "restart_detected":
           return { kind: "warning", agent: null, text: "Continuum was closed while this was running. Progress is saved." };
         case "agent_terminated":
           return { kind: "warning", agent: null, text: `${agentLabel(str(d.agent))} was stopped.` };
+        case "operation_interrupted":
+          return {
+            kind: "warning",
+            agent: null,
+            text: `No result was reported for \`${str(d.subject)}\`, so its outcome is unknown.`,
+          };
+        case "operation_review_requested":
+          return { kind: "warning", agent: null, text: `Waiting for you to check the outcome of \`${str(d.subject)}\`.` };
         default:
           return null;
       }

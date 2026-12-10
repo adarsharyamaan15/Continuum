@@ -131,13 +131,70 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE memory ADD COLUMN shared INTEGER NOT NULL DEFAULT 1;
     "#,
+    // v4: the execution context an approval was given in. Older rows have no
+    // context, so their approvals are never reused (denials still apply).
+    r#"
+    ALTER TABLE approvals ADD COLUMN context_key TEXT;
+    "#,
+    // v5: operation ledger (ADR 0007). One immutable row per operation and
+    // append-only lifecycle events; state is derived by folding the events.
+    r#"
+    CREATE TABLE operations (
+        id                TEXT PRIMARY KEY,
+        task_id           TEXT NOT NULL REFERENCES tasks(id),
+        run_id            TEXT NOT NULL,
+        agent_id          TEXT NOT NULL,
+        correlation       TEXT,
+        observation_json  TEXT NOT NULL,
+        workspace_root    TEXT NOT NULL,
+        context_digest    TEXT NOT NULL,
+        at                INTEGER NOT NULL,
+        -- The subtask in progress when it was first reported, if any.
+        subtask           TEXT,
+        -- An operation of an earlier run that reported the same provider
+        -- identifiers (e.g. a resumed session reusing an item id).
+        prior_operation   TEXT REFERENCES operations(id)
+    );
+    -- Repeated reports about one provider item *within one run* land on one
+    -- record. Another run never merges into it. Records without a
+    -- correlation id (NULL) are never merged.
+    CREATE UNIQUE INDEX operations_by_item ON operations(task_id, run_id, agent_id, correlation);
+    CREATE INDEX operations_by_task ON operations(task_id, at);
+
+    CREATE TABLE operation_events (
+        seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+        operation_id  TEXT NOT NULL REFERENCES operations(id),
+        event_json    TEXT NOT NULL,
+        at            INTEGER NOT NULL
+    );
+    CREATE INDEX operation_events_by_operation ON operation_events(operation_id, seq);
+
+    CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations
+        BEGIN SELECT RAISE(ABORT, 'operations are immutable'); END;
+    CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations
+        BEGIN SELECT RAISE(ABORT, 'operations are immutable'); END;
+    CREATE TRIGGER operation_events_no_update BEFORE UPDATE ON operation_events
+        BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
+    CREATE TRIGGER operation_events_no_delete BEFORE DELETE ON operation_events
+        BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    migrate_to(conn, i64::try_from(MIGRATIONS.len()).unwrap_or(i64::MAX))
+}
+
+/// The newest schema version.
+#[cfg(test)]
+pub const LATEST: usize = MIGRATIONS.len();
+
+/// Applies migrations up to and including `target` (tests build databases
+/// as older releases left them).
+pub(crate) fn migrate_to(conn: &Connection, target: i64) -> rusqlite::Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (index, sql) in MIGRATIONS.iter().enumerate() {
         let version = i64::try_from(index).unwrap_or(i64::MAX) + 1;
-        if version <= current {
+        if version <= current || version > target {
             continue;
         }
         conn.execute_batch(&format!(

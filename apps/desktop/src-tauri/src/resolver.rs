@@ -1,7 +1,7 @@
 //! Routes agent approval requests to the window and waits for the user.
 
 use async_trait::async_trait;
-use continuum_core::{ApprovalRequest, Decision, GrantScope, TaskId, UserDecision};
+use continuum_core::{ActionClass, ApprovalRequest, Decision, GrantScope, TaskId, UserDecision};
 use continuum_orchestrator::ApprovalResolver;
 use continuum_storage::Store;
 use serde::Serialize;
@@ -19,6 +19,16 @@ pub struct ApprovalPrompt {
     pub request_id: String,
     pub action: String,
     pub rationale: String,
+    /// Whether "remember for this task" can apply: only when the execution
+    /// context (provider, folder, sandbox, environment, policy) is known.
+    pub reusable: bool,
+    /// Where the action would run, for display.
+    pub working_directory: Option<String>,
+    /// `operation_review` (an uncertain outcome to check before resuming),
+    /// `retry` (repeat an interrupted request) or `action`.
+    pub kind: &'static str,
+    /// For `operation_review`: the ledger operation to show.
+    pub operation_id: Option<String>,
 }
 
 pub struct UiResolver {
@@ -71,6 +81,30 @@ impl ApprovalResolver for UiResolver {
             request_id: request.id.to_string(),
             action: request.action.describe(),
             rationale: request.rationale.clone(),
+            // Review and retry decisions are bound to one operation or one
+            // interruption, never remembered.
+            reusable: matches!(
+                request.action,
+                ActionClass::RunCommand { .. }
+                    | ActionClass::NetworkAccess { .. }
+                    | ActionClass::InstallDependency { .. }
+                    | ActionClass::WriteOutsideWorkspace { .. }
+            ) && request.context.as_ref().and_then(|c| c.key()).is_some(),
+            operation_id: match &request.action {
+                ActionClass::ResumeAfterUncertainOperation { operation, .. } => {
+                    Some(operation.clone())
+                }
+                _ => None,
+            },
+            kind: match request.action {
+                ActionClass::ResumeAfterUncertainOperation { .. } => "operation_review",
+                ActionClass::RetryNonIdempotentSubtask { .. } => "retry",
+                _ => "action",
+            },
+            working_directory: request
+                .context
+                .as_ref()
+                .map(|c| c.working_directory.clone()),
         };
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending.lock() {

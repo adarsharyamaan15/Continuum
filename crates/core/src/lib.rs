@@ -10,6 +10,7 @@ pub mod clock;
 pub mod context;
 pub mod event;
 pub mod ids;
+pub mod operation;
 pub mod permission;
 pub mod quota;
 pub mod redact;
@@ -19,7 +20,9 @@ pub use clock::{Clock, ManualClock, Millis, SystemClock};
 pub use context::{ContextPackage, MemoryNote};
 pub use event::{AgentEvent, ControlSignal, ExecutionSafety, StopReason};
 pub use ids::{generate_id, AgentId, ApprovalId, CheckpointId, ProjectId, SubtaskId, TaskId};
-pub use permission::{ActionClass, ApprovalRequest, Decision, GrantScope, UserDecision};
+pub use permission::{
+    ActionClass, ApprovalContext, ApprovalRequest, Decision, GrantScope, UserDecision,
+};
 pub use quota::{
     Provenance, QuotaSignal, TelemetryCapability, TelemetrySource, UsageWindowReading,
 };

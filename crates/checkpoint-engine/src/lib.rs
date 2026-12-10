@@ -8,6 +8,7 @@
 //!
 //! See `docs/CHECKPOINT_PROTOCOL.md` for the field-by-field specification.
 
+use continuum_core::operation::OperationSummary;
 use continuum_core::{
     AcceptanceCriterion, ActionClass, AgentEvent, AgentId, ApprovalId, ApprovalRequest,
     CheckpointId, ContextPackage, Decision, GrantScope, Millis, ProjectId, StopReason, Subtask,
@@ -138,6 +139,15 @@ pub struct Checkpoint {
     pub last_event_seq: i64,
     /// True if any input came from a mock agent or mock telemetry.
     pub contains_simulated_data: bool,
+    /// Operations recorded in the ledger, with their derived state. Those
+    /// with `needs_decision` must be reviewed before work resumes.
+    ///
+    /// Added after schema version 1 was in use, without a version bump: it is
+    /// optional when reading (older checkpoints have none) and omitted when
+    /// empty, so an older checkpoint re-serializes to identical bytes and
+    /// keeps its digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<OperationSummary>,
 }
 
 /// An agent event as recorded in the event store.
@@ -163,6 +173,8 @@ pub struct BuildInput<'a> {
     pub workspace: &'a Workspace,
     pub previous_agent: Option<AgentId>,
     pub now: Millis,
+    /// Operation ledger summaries (ADR 0007), oldest first.
+    pub operations: Vec<OperationSummary>,
 }
 
 /// Builds a checkpoint purely from observed facts.
@@ -241,14 +253,16 @@ pub fn build(input: BuildInput<'_>) -> Checkpoint {
             }),
             AgentEvent::DecisionRecorded { summary } => decisions.push(summary.clone()),
             AgentEvent::ErrorObserved { message } => known_errors.push(message.clone()),
-            AgentEvent::ApprovalRequested { request } => requested.push(request.clone()),
+            AgentEvent::ApprovalRequested { request } => requested.push((**request).clone()),
             AgentEvent::Stopped {
                 reason: StopReason::Crashed { message },
             } => known_errors.push(format!("agent crashed: {message}")),
             AgentEvent::Stopped { .. }
             | AgentEvent::Message { .. }
             | AgentEvent::Quota { .. }
-            | AgentEvent::ProcessStarted { .. } => {}
+            | AgentEvent::ProcessStarted { .. }
+            // Folded by the operation ledger, which supplies `operations`.
+            | AgentEvent::Operation { .. } => {}
         }
     }
 
@@ -262,7 +276,8 @@ pub fn build(input: BuildInput<'_>) -> Checkpoint {
 
     let mut unresolved = Vec::new();
     if let Some(id) = &started {
-        let idempotent = input.spec.subtask(id).map_or(true, |s| s.idempotent);
+        // An unknown subtask is never assumed safe to repeat.
+        let idempotent = input.spec.subtask(id).is_some_and(|s| s.idempotent);
         unresolved.push(if idempotent {
             format!("subtask `{id}` was interrupted before completion; partial changes may exist")
         } else {
@@ -277,6 +292,19 @@ pub fn build(input: BuildInput<'_>) -> Checkpoint {
         .map(|t| format!("test suite `{}` reported {} failures", t.suite, t.failed))
         .collect();
     unresolved.extend(failing_tests);
+    let undecided: Vec<&OperationSummary> = input
+        .operations
+        .iter()
+        .filter(|o| o.needs_decision)
+        .collect();
+    for op in &undecided {
+        unresolved.push(format!(
+            "`{}` ({}): outcome {}; it may have had effects. Verify before continuing; do not repeat it blindly",
+            op.subject,
+            op.agent,
+            op.certainty_label()
+        ));
+    }
 
     let pending_approvals: Vec<ApprovalRequest> = requested
         .into_iter()
@@ -284,6 +312,10 @@ pub fn build(input: BuildInput<'_>) -> Checkpoint {
         .collect();
 
     let recommended_next_action = match (&started, pending.first()) {
+        _ if !undecided.is_empty() => format!(
+            "Check the outcome of {} operation(s) with an uncertain result before doing anything else",
+            undecided.len()
+        ),
         (Some(id), _) => {
             let title = input
                 .spec
@@ -323,6 +355,7 @@ pub fn build(input: BuildInput<'_>) -> Checkpoint {
         recommended_next_action,
         last_event_seq: last_seq,
         contains_simulated_data: simulated,
+        operations: input.operations,
     }
 }
 
@@ -510,6 +543,7 @@ pub fn context_package(checkpoint: &Checkpoint) -> ContextPackage {
         previous_agent: checkpoint.previous_agent.clone(),
         recommended_next_action: checkpoint.recommended_next_action.clone(),
         project_memory: Vec::new(),
+        operations: checkpoint.operations.clone(),
     }
 }
 
@@ -566,6 +600,7 @@ mod tests {
             workspace: ws,
             previous_agent: Some("mock-claude".into()),
             now: 1,
+            operations: Vec::new(),
         }
     }
 
@@ -662,5 +697,40 @@ mod tests {
         let json = serde_json::to_string(&cp).expect("json");
         let back: Checkpoint = serde_json::from_str(&json).expect("parse");
         assert_eq!(back, cp);
+    }
+
+    #[test]
+    fn checkpoints_written_before_the_operations_field_still_load_and_keep_their_digest() {
+        let (_dir, ws, _) = setup();
+        let spec = spec();
+        let events = vec![ev(
+            1,
+            AgentEvent::SubtaskStarted {
+                subtask: "s1".into(),
+            },
+        )];
+        let cp = build(input(&spec, &events, &ws));
+        assert!(cp.operations.is_empty());
+        // An older version wrote the same fields in the same order, without
+        // `operations`; with no operations the current form is identical.
+        let old_bytes = serde_json::to_vec(&cp).expect("bytes");
+        assert!(!String::from_utf8_lossy(&old_bytes).contains("\"operations\""));
+        let loaded: Checkpoint = serde_json::from_slice(&old_bytes).expect("old checkpoint loads");
+        assert!(loaded.operations.is_empty());
+        assert_eq!(
+            serde_json::to_vec(&loaded).expect("bytes"),
+            old_bytes,
+            "identical bytes"
+        );
+        assert_eq!(digest(&loaded), continuum_workspace::sha256_hex(&old_bytes));
+        assert!(context_package(&loaded).operations.is_empty());
+        // Summaries written before `subtask` / `redo_pending` existed load too.
+        let summary: continuum_core::operation::OperationSummary = serde_json::from_value(serde_json::json!({
+            "id": "op_1", "agent": "codex", "kind": "command", "subject": "ls",
+            "lifecycle": "completed", "authorization": "not_requested", "certainty": "confirmed",
+            "scope": "workspace", "evidence": [], "notes": [], "needs_decision": false
+        }))
+        .expect("older summary loads");
+        assert!(!summary.redo_pending && summary.subtask.is_none());
     }
 }

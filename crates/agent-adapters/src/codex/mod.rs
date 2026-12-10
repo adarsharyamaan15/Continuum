@@ -29,6 +29,7 @@ use continuum_core::capability::{
     Assurance, EscalationHandling, ExecutionMode, IntegrationStatus, Interruption, Verification,
     WorkspaceChanges, WriteConfinement,
 };
+use continuum_core::operation::OperationEvent;
 use continuum_core::{
     generate_id, AgentEvent, AgentId, ApprovalId, ApprovalRequest, Clock, ControlSignal, Decision,
     ExecutionSafety, QuotaSignal, StopReason, TelemetryCapability, TelemetrySource,
@@ -232,6 +233,11 @@ impl AgentAdapter for CodexAdapter {
         }
     }
 
+    async fn assurance_fresh(&self, workspace: &Path) -> Assurance {
+        *self.probe_cache.lock().await = None;
+        self.assurance(workspace).await
+    }
+
     async fn assurance(&self, _workspace: &Path) -> Assurance {
         match self.probe().await {
             Ok(probe) => probe.assurance,
@@ -277,6 +283,9 @@ enum TurnEnd {
 
 struct Session {
     process: SupervisedProcess,
+    /// Context for approval requests from this run (provider, workspace,
+    /// sandbox, environment digest).
+    approval_base: continuum_core::ApprovalContext,
     rpc: Arc<RpcClient>,
     events: mpsc::Sender<AgentEvent>,
     clock: Arc<dyn Clock>,
@@ -284,6 +293,8 @@ struct Session {
     stop_after_turn: bool,
     cancel_requested: bool,
     readings: HashMap<String, UsageWindowReading>,
+    /// The sandbox Codex reported for this thread (ledger evidence).
+    sandbox: Option<continuum_core::operation::SandboxEvidence>,
 }
 
 async fn run(
@@ -311,6 +322,13 @@ async fn run(
         .send(process_started_event(&process, "codex app-server"))
         .await;
     let mut session = Session {
+        approval_base: continuum_core::ApprovalContext {
+            provider: AgentId::new(CODEX_ID),
+            working_directory: root.display().to_string(),
+            sandbox: "workspace-write; approvals on-request".into(),
+            environment: crate::process::environment_digest(&exe),
+            policy: String::new(),
+        },
         process,
         rpc,
         events: events.clone(),
@@ -319,6 +337,7 @@ async fn run(
         stop_after_turn: false,
         cancel_requested: false,
         readings: HashMap::new(),
+        sandbox: None,
     };
     let reason = session
         .drive(&request, &root, &mut incoming, &mut control, &mut tracker)
@@ -431,6 +450,9 @@ impl Session {
                 message: "codex did not return a thread id".into(),
             });
         };
+        // What Codex says it applied, not what was asked for. Missing
+        // evidence leaves every operation's scope unknown.
+        self.sandbox = mapping::sandbox_evidence(&thread);
 
         for (index, subtask) in request.pending_subtasks.iter().enumerate() {
             if !self.drain_control(control).await {
@@ -586,8 +608,23 @@ impl Session {
                     let Some(message) = message else { return TurnEnd::ProcessGone };
                     match message {
                         Incoming::Notification { method, params } => match method.as_str() {
+                            "item/started" => {
+                                if let Some(item) = params.get("item") {
+                                    // Observed after Codex began it: Codex
+                                    // dispatches sandboxed operations itself.
+                                    if let Some(observation) = mapping::operation_for_item(item, thread_id, self.sandbox.as_ref()) {
+                                        self.emit(AgentEvent::Operation { observation: Box::new(observation), event: OperationEvent::Started }).await;
+                                    }
+                                }
+                            }
                             "item/completed" => {
                                 if let Some(item) = params.get("item") {
+                                    if let (Some(observation), Some(event)) = (
+                                        mapping::operation_for_item(item, thread_id, self.sandbox.as_ref()),
+                                        mapping::finish_for_item(item),
+                                    ) {
+                                        self.emit(AgentEvent::Operation { observation: Box::new(observation), event }).await;
+                                    }
                                     for event in mapping::events_for_item(item) {
                                         self.emit(event).await;
                                     }
@@ -622,12 +659,18 @@ impl Session {
                             _ => {}
                         },
                         Incoming::Request { id, method, params } => {
-                            match mapping::approval_action(&method, &params) {
-                                Some((action, rationale)) => {
+                            match mapping::approval_action(&method, &params, &self.approval_base) {
+                                Some((action, rationale, context)) => {
                                     let approval_id = ApprovalId::new(generate_id("appr"));
                                     self.approvals.insert(approval_id.clone(), id);
                                     self.emit(AgentEvent::ApprovalRequested {
-                                        request: ApprovalRequest { id: approval_id, action, rationale },
+                                        request: Box::new(ApprovalRequest {
+                                            id: approval_id,
+                                            action,
+                                            rationale,
+                                            context,
+                                            operation: mapping::operation_for_approval(&method, &params, self.sandbox.as_ref()).map(Box::new),
+                                        }),
                                     })
                                     .await;
                                 }

@@ -53,6 +53,7 @@ async fn codex_completes_a_small_real_task() {
             previous_agent: None,
             recommended_next_action: "Create the file".into(),
             project_memory: vec![],
+            operations: vec![],
         },
         pending_subtasks: vec![Subtask {
             id: "hello".into(),
