@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionClass {
+    UseTool {
+        name: String,
+        input: String,
+    },
     RunCommand {
         program: String,
         args: Vec<String>,
@@ -51,6 +55,7 @@ impl ActionClass {
 
     pub fn describe(&self) -> String {
         match self {
+            ActionClass::UseTool { name, input } => format!("use {name}: {input}"),
             ActionClass::RunCommand { program, args } => {
                 format!("run `{} {}`", program, args.join(" "))
             }

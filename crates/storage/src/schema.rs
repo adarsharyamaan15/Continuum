@@ -178,6 +178,115 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER operation_events_no_delete BEFORE DELETE ON operation_events
         BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
     "#,
+    // v6: general desktop work (ADR 0008): user grants, apps, and tasks that
+    // run outside code projects. Grants are never deleted, only revoked.
+    r#"
+    CREATE TABLE grants (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        path        TEXT NOT NULL,
+        kind        TEXT NOT NULL CHECK (kind IN ('file', 'folder')),
+        can_read    INTEGER NOT NULL,
+        can_send    INTEGER NOT NULL,
+        can_modify  INTEGER NOT NULL,
+        created_at  INTEGER NOT NULL,
+        revoked_at  INTEGER
+    );
+    CREATE TABLE app_grants (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        path        TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        revoked_at  INTEGER
+    );
+    CREATE TABLE desk_tasks (
+        id          TEXT PRIMARY KEY,
+        request     TEXT NOT NULL,
+        agent       TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        -- JSON array of the grant ids whose contents the task may use.
+        grant_ids   TEXT NOT NULL,
+        staging     TEXT,
+        result      TEXT,
+        detail      TEXT,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE TABLE desk_events (
+        seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id     TEXT NOT NULL REFERENCES desk_tasks(id),
+        kind        TEXT NOT NULL,
+        payload     TEXT NOT NULL,
+        at          INTEGER NOT NULL
+    );
+    CREATE INDEX desk_events_by_task ON desk_events(task_id, seq);
+    -- Changes Continuum proposes or makes on the user's behalf. `state` moves
+    -- proposed -> applied | discarded | failed and never back, so an applied
+    -- action is never repeated after a restart.
+    CREATE TABLE desk_actions (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id         TEXT NOT NULL REFERENCES desk_tasks(id),
+        kind            TEXT NOT NULL,
+        payload         TEXT NOT NULL,
+        needs_approval  INTEGER NOT NULL,
+        state           TEXT NOT NULL,
+        outcome         TEXT,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+    );
+    CREATE INDEX desk_actions_by_task ON desk_actions(task_id, id);
+    "#,
+    // v7: the command center. Roles the user writes, the agent "seats" (one
+    // screen each) and which seat and role a desk task ran as. Built-in roles
+    // are code, not rows. Two seats are created to start with.
+    r#"
+    CREATE TABLE custom_roles (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL,
+        category         TEXT NOT NULL,
+        summary          TEXT NOT NULL,
+        instructions     TEXT NOT NULL,
+        skills_json      TEXT NOT NULL,
+        suggested_agent  TEXT NOT NULL,
+        created_at       INTEGER NOT NULL,
+        updated_at       INTEGER NOT NULL,
+        deleted_at       INTEGER
+    );
+    CREATE TABLE seats (
+        id          TEXT PRIMARY KEY,
+        label       TEXT NOT NULL,
+        agent       TEXT NOT NULL,
+        role_id     TEXT,
+        position    INTEGER NOT NULL,
+        created_at  INTEGER NOT NULL,
+        removed_at  INTEGER
+    );
+    INSERT INTO seats (id, label, agent, role_id, position, created_at)
+        VALUES ('seat_codex_1', 'Codex', 'codex', NULL, 0, 0),
+               ('seat_claude_1', 'Claude', 'claude-code', NULL, 1, 0);
+    ALTER TABLE desk_tasks ADD COLUMN seat_id TEXT;
+    ALTER TABLE desk_tasks ADD COLUMN role_id TEXT;
+    "#,
+    // v8: team runs. A coordinator plans one request into steps for several
+    // seats; steps wait for the steps they depend on, run in parallel
+    // otherwise, and receive their prerequisites' results.
+    r#"
+    CREATE TABLE team_runs (
+        id                TEXT PRIMARY KEY,
+        request           TEXT NOT NULL,
+        coordinator_seat  TEXT,
+        state             TEXT NOT NULL,
+        plan_json         TEXT,
+        detail            TEXT,
+        created_at        INTEGER NOT NULL,
+        updated_at        INTEGER NOT NULL
+    );
+    ALTER TABLE desk_tasks ADD COLUMN team_id TEXT;
+    -- JSON array of desk task ids this step waits for.
+    ALTER TABLE desk_tasks ADD COLUMN depends_on TEXT;
+    -- The step's key in the plan ("plan" for the coordinator's own step).
+    ALTER TABLE desk_tasks ADD COLUMN plan_key TEXT;
+    CREATE INDEX desk_tasks_by_team ON desk_tasks(team_id);
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

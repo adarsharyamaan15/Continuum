@@ -58,7 +58,10 @@ pub struct AppState {
     pub orchestrator: Arc<Orchestrator>,
     pub codex: Arc<CodexAdapter>,
     pub claude: Arc<ClaudeCodeAdapter>,
+    pub acp: Vec<Arc<continuum_agents::acp::AcpAdapter>>,
+    pub acp_error: Option<String>,
     pub resolver: Arc<UiResolver>,
+    pub desk: Arc<crate::desk::DeskManager>,
     /// Projects with a task currently running.
     pub running: Mutex<HashSet<ProjectId>>,
 }
@@ -72,6 +75,19 @@ impl AppState {
         let claude = Arc::new(ClaudeCodeAdapter::new(clock.clone()));
         let mut registry = AgentRegistry::new();
         registry.register(codex.clone()).register(claude.clone());
+        let (configs, acp_error) = match crate::agents::load(data_dir) {
+            Ok(configs) => (configs, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let mut acp = Vec::new();
+        for config in configs {
+            let adapter = Arc::new(continuum_agents::acp::AcpAdapter::new(
+                config,
+                clock.clone(),
+            )?);
+            registry.register(adapter.clone());
+            acp.push(adapter);
+        }
         let resolver = Arc::new(UiResolver::new(app.clone(), store.clone()));
         let orchestrator = Arc::new(Orchestrator::new(
             store.clone(),
@@ -136,13 +152,23 @@ impl AppState {
             }
         });
 
+        let desk = Arc::new(crate::desk::DeskManager::new(
+            crate::desk::window_notifier(app.clone()),
+            store.clone(),
+            data_dir,
+            codex.clone(),
+            claude.clone(),
+        ));
         Ok(Self {
+            desk,
             app,
             data_dir: data_dir.to_path_buf(),
             store,
             orchestrator,
             codex,
             claude,
+            acp,
+            acp_error,
             resolver,
             running: Mutex::new(HashSet::new()),
         })

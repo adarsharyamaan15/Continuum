@@ -14,6 +14,7 @@
 //! - approvals = server requests answered with the user's decision;
 //! - file changes = on-disk snapshot diff after every turn.
 
+pub mod desk;
 pub mod mapping;
 mod rpc;
 

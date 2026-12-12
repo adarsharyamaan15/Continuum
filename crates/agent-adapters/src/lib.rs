@@ -10,6 +10,7 @@
 //! which is how the orchestrator confirms an agent is no longer modifying the
 //! workspace before handing it to another.
 
+pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
@@ -35,6 +36,7 @@ use tokio::task::JoinHandle;
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     Mock,
+    Acp,
     ClaudeCode,
     Codex,
 }

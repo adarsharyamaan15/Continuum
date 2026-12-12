@@ -1,12 +1,8 @@
 //! "Copy and open Claude Code": opens the user's own, unmodified `claude` in
 //! Terminal, in the project folder, for the user to drive.
 //!
-//! Continuum never types into Claude Code, passes it a prompt, or reads its
-//! output: the user pastes the handoff message themselves. Claude Code signs
-//! in and bills however the user has set it up in their own shell. This is
-//! the route Anthropic's documentation describes for products (users signing
-//! in to the unmodified binary themselves); the automatic `claude -p` handoff
-//! stays blocked in the adapter.
+//! This optional manual route is separate from the automatic adapter. It sends
+//! no prompt and leaves authentication and billing to the user's login shell.
 
 use std::path::{Path, PathBuf};
 
@@ -130,6 +126,7 @@ fn open_launcher(_folder: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -207,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_handoff_never_makes_claude_eligible_for_automatic_runs() {
+    fn automatic_claude_accepts_verified_subscription_authentication() {
         use continuum_agents::claude::ClaudeCodeAdapter;
         use continuum_core::capability::{
             evaluate, Assurance, AuthMethod, BillingAssurance, IntegrationStatus, OverageRisk,
@@ -216,9 +213,9 @@ mod tests {
         let caps = ClaudeCodeAdapter::capabilities();
         assert!(matches!(
             caps.integration,
-            IntegrationStatus::Unconfirmed { .. }
+            IntegrationStatus::Permitted { .. }
         ));
-        // Even with the best possible sign-in, automatic execution stays blocked.
+        // The automatic adapter checks subscription sign-in independently.
         let signed_in = Assurance {
             auth: AuthMethod::Subscription {
                 plan: Some("max".into()),
@@ -230,10 +227,6 @@ mod tests {
             notes: vec![],
         };
         let e = evaluate(&caps, &signed_in, &SecurityRequirements::default());
-        assert!(!e.is_eligible());
-        assert!(e
-            .blockers
-            .iter()
-            .any(|b| b.contains("integration not confirmed")));
+        assert!(e.is_eligible(), "{:?}", e.blockers);
     }
 }

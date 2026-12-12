@@ -18,8 +18,8 @@ export interface AgentStatus {
   blockers: string[];
   warnings: string[];
   verification: string;
-  /** Continuing in this agent yourself, separate from automatic runs. */
-  manual: { available: boolean; detail: string } | null;
+  /** Present only on older backends. */
+  manual?: { available: boolean; detail: string } | null;
 }
 
 export interface Project {
@@ -27,6 +27,7 @@ export interface Project {
   name: string;
   root: string;
   agent: string;
+  allow_mixed_handoffs: boolean;
 }
 
 export interface OperationInfo {
@@ -108,11 +109,13 @@ export const api = {
   agentsStatus: () => invoke<AgentStatus[]>("agents_status"),
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string, root: string) => invoke<Project>("create_project", { name, root }),
+  setProjectHandoffs: (projectId: string, enabled: boolean) =>
+    invoke<void>("set_project_handoffs", { projectId, enabled }),
   setProjectAgent: (projectId: string, agent: string) =>
     invoke<void>("set_project_agent", { projectId, agent }),
   projectDetail: (projectId: string) => invoke<ProjectDetail>("project_detail", { projectId }),
-  sendMessage: (projectId: string, textInput: string, agent: string) =>
-    invoke<string>("send_message", { projectId, textInput, agent }),
+  sendMessage: (projectId: string, textInput: string, agent: string, roleId?: string | null) =>
+    invoke<string>("send_message", { projectId, textInput, agent, roleId: roleId ?? null }),
   resumeTask: (taskId: string) => invoke<void>("resume_task", { taskId }),
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
   answerApproval: (requestId: string, approve: boolean, remember: boolean) =>
@@ -131,6 +134,162 @@ export const api = {
     invoke<{ changed: string[]; deleted: string[] }>("sync_external_changes", { projectId, note }),
 };
 
+export interface Grant {
+  id: number;
+  path: string;
+  kind: "file" | "folder";
+  access: { read: boolean; send: boolean; modify: boolean };
+  created_at: number;
+  revoked_at: number | null;
+}
+
+export interface AppGrant {
+  id: number;
+  path: string;
+  name: string;
+}
+
+export interface DeskEvent {
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  at: number;
+}
+
+export interface DeskAction {
+  id: number;
+  kind: "save" | "move";
+  payload: { from?: string; to?: string | null; name?: string; overwrite?: boolean };
+  needs_approval: boolean;
+  state: "proposed" | "applied" | "discarded" | "failed";
+  outcome: string | null;
+}
+
+export interface DeskTask {
+  id: string;
+  request: string;
+  agent: string;
+  state:
+    | "queued"
+    | "running"
+    | "blocked"
+    | "waiting_agent"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "interrupted"
+    | "skipped";
+  grant_ids: number[];
+  staging: string | null;
+  result: string | null;
+  detail: string | null;
+  created_at: number;
+  seat_id: string | null;
+  role_id: string | null;
+  team_id: string | null;
+  depends_on: string[];
+  plan_key: string | null;
+  events: DeskEvent[];
+  actions: DeskAction[];
+}
+
+export interface TeamRun {
+  id: string;
+  request: string;
+  coordinator_seat: string | null;
+  state: "planning" | "running" | "completed" | "partial" | "failed" | "cancelled" | "interrupted";
+  detail: string | null;
+  final_step: string | null;
+  created_at: number;
+}
+
+export interface DeskState {
+  grants: Grant[];
+  apps: AppGrant[];
+  tasks: DeskTask[];
+  teams: TeamRun[];
+}
+
+export const desk = {
+  state: () => invoke<DeskState>("desk_state"),
+  grant: (path: string, read: boolean, send: boolean, modify: boolean) =>
+    invoke<Grant>("desk_grant", { path, read, send, modify }),
+  setAccess: (grantId: number, read: boolean, send: boolean, modify: boolean) =>
+    invoke<boolean>("desk_set_access", { grantId, read, send, modify }),
+  revoke: (grantId: number) => invoke<string>("desk_revoke", { grantId }),
+  grantApp: (path: string) => invoke<AppGrant>("desk_grant_app", { path }),
+  revokeApp: (appId: number) => invoke<boolean>("desk_revoke_app", { appId }),
+  submit: (request: string, agent: string, seatId?: string) =>
+    invoke<string>("desk_submit", { request, agent, seatId: seatId ?? null }),
+  reassign: (taskId: string, agent: string) => invoke<boolean>("desk_reassign", { taskId, agent }),
+  cancel: (taskId: string) => invoke<boolean>("desk_cancel", { taskId }),
+  teamSubmit: (request: string, coordinatorSeat: string) =>
+    invoke<string>("desk_team_submit", { request, coordinatorSeat }),
+  teamCancel: (teamId: string) => invoke<void>("desk_team_cancel", { teamId }),
+  teamResume: (teamId: string) => invoke<void>("desk_team_resume", { teamId }),
+  apply: (actionId: number, folder?: string) => invoke<string>("desk_apply", { actionId, folder: folder ?? null }),
+  discard: (actionId: number) => invoke<void>("desk_discard", { actionId }),
+  open: (path: string, appId: number) => invoke<string>("desk_open", { path, appId }),
+};
+
+export type RoleCategory = "build" | "operate" | "review" | "research" | "plan" | "write" | "data" | "design";
+
+export interface Skill {
+  name: string;
+  prompt: string;
+}
+
+export interface Role {
+  id: string;
+  name: string;
+  category: RoleCategory;
+  summary: string;
+  instructions: string;
+  skills: Skill[];
+  suggested_agent: "codex" | "claude-code" | "any";
+  builtin: boolean;
+}
+
+export type RoleDraft = Omit<Role, "id" | "builtin">;
+
+export interface Seat {
+  id: string;
+  label: string;
+  agent: "codex" | "claude-code";
+  role_id: string | null;
+  position: number;
+}
+
+export interface CommandCenterState {
+  seats: Seat[];
+  roles: Role[];
+  categories: { id: RoleCategory; label: string }[];
+  max_seats: number;
+}
+
+export const cc = {
+  state: () => invoke<CommandCenterState>("command_center"),
+  seatAdd: (label: string, agent: string, roleId: string | null) =>
+    invoke<Seat>("seat_add", { label, agent, roleId }),
+  seatUpdate: (seatId: string, label: string, agent: string, roleId: string | null) =>
+    invoke<boolean>("seat_update", { seatId, label, agent, roleId }),
+  seatRemove: (seatId: string) => invoke<boolean>("seat_remove", { seatId }),
+  roleSave: (roleId: string | null, draft: RoleDraft) => invoke<Role>("role_save", { roleId, draft }),
+  roleDelete: (roleId: string) => invoke<boolean>("role_delete", { roleId }),
+};
+
 export function errorText(err: unknown): string {
   return typeof err === "string" ? err : err instanceof Error ? err.message : JSON.stringify(err);
 }
+
+export interface AcpAgentConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  subscription_provider: "claude_code" | "codex";
+}
+export const acpApi = {
+  list: () => invoke<AcpAgentConfig[]>("acp_agents"),
+  save: (configs: AcpAgentConfig[]) => invoke<void>("save_acp_agents", { configs }),
+};

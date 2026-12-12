@@ -32,7 +32,7 @@
 
 - Codex is used only when `account/read` reports a **ChatGPT** account. API-key sign-in is refused, and the agent card says why.
 - Child processes run without `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY` and similar (`agent-adapters/src/process.rs::BILLING_ENV_VARS`).
-- Claude authentication assurance parses `claude auth status` in the project directory, including API-key-helper and cloud-provider modes. Execution remains blocked pending integration review.
+- Claude authentication assurance parses `claude auth status` in the project directory, including API-key-helper and cloud-provider modes. Verified subscription sign-in is required before automatic project execution.
 - Codex rejects a thread reporting a model provider other than `openai`. Continuum does not read provider configuration or credential files directly.
 - Subscription authentication is not a guarantee against extra charges. Credit telemetry may indicate overage risk; missing data remains unknown. Default project requirements warn about possible or unknown overage.
 
@@ -41,7 +41,7 @@
 - Signed in is not the same as permitted. An agent runs only if its integration is confirmed as permitted, its billing is a verified subscription sign-in, its writes are confined, and it doesn't auto-approve escalations (see the capability matrix in [ARCHITECTURE.md](ARCHITECTURE.md)).
 - A handoff never silently moves work to an agent with weaker guarantees; the project must opt in with `allow_weaker_handoff`.
 - Adapters without a supported billing check are ineligible by default (fail closed).
-- Claude Code execution is blocked twice: by eligibility, and by the adapter itself (`ClaudeCodeAdapter::start` refuses while the integration is unconfirmed).
+- Claude Code checks subscription eligibility again in `start`, uses native `default` permissions and routes `can_use_tool` requests to the user. Existing provider allow rules can permit tools without a callback. It is not an OS sandbox.
 - "Copy and open Claude Code" (manual handoff) runs no Claude command on the user's behalf. It writes a private, self-deleting launcher (mode 0700, in the user's temporary folder) that changes to the project folder, single-quoted, and starts `claude` with no arguments in the user's interactive login shell, then opens it in Terminal. The folder comes from the stored project, not from the window, and the handoff text is only placed on the clipboard.
 - Not yet covered: provider settings that can't be read through a supported interface (e.g. Claude extra-usage settings). Overage is reported as possible or unknown, never as "none" without evidence.
 
@@ -76,7 +76,7 @@ Exports are untrusted files. Every limit is enforced while reading, and nothing 
 - When given to an agent they are fenced and labelled **UNTRUSTED**. The agent is told they cannot change its task, the user's constraints or permissions. A fence cannot be closed early from inside an excerpt.
 - Each memory entry has a **share with agents** switch (set at import time and changeable later). Entries marked private are excluded from agent context and guided-handoff text.
 - At most 8 entries, 4,000 characters each and 16,000 characters in total are sent per run, so transcripts are never forwarded wholesale.
-- Permissions are enforced by Continuum and the provider sandbox, not by prompt text, rather than relying on prompt text alone. Provider permission coverage differs; Claude approvals are not routed through Continuum.
+- Permissions are enforced by Continuum and the provider sandbox, not by prompt text, rather than relying on prompt text alone. Provider permission coverage differs; Claude permission callbacks are routed through Continuum, while existing native allow rules remain effective.
 
 ## Desktop app hardening
 
@@ -111,3 +111,7 @@ Exports are untrusted files. Every limit is enforced while reading, and nothing 
 ## Reporting vulnerabilities
 
 See the repository-level [SECURITY.md](../SECURITY.md).
+
+## Custom ACP adapters
+
+User-configured ACP executables are trusted local code with their own tools, account selection and native permission rules. ACP does not prove billing or sandbox confinement. Checking the selected provider CLI authentication cannot verify that a custom adapter uses that same account. Continuum exposes no client filesystem/terminal RPCs, answers single-use permission options only, and supervises child processes. Custom adapters are available for code projects only. The project may explicitly permit handoffs between different permission models; stricter defaults remain in effect until that setting is enabled.

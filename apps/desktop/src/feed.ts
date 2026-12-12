@@ -32,8 +32,10 @@ export function resetsIn(resetsAt: number | null): string {
   if (!resetsAt) return "";
   const ms = resetsAt - Date.now();
   if (ms <= 0) return "resets now";
-  const hours = Math.floor(ms / 3_600_000);
-  const minutes = Math.round((ms % 3_600_000) / 60_000);
+  // Round up to whole minutes first, so 4h 59.6m reads "5h 0m", never "4h 60m".
+  const total = Math.ceil(ms / 60_000);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
   if (hours >= 24) return `resets in ${Math.round(hours / 24)}d`;
   return hours > 0 ? `resets in ${hours}h ${minutes}m` : `resets in ${minutes}m`;
 }

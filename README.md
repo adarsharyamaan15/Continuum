@@ -50,7 +50,7 @@ It records execution events, maintains searchable project memory, and builds che
 
 > **Early alpha · macOS first**
 >
-> Codex integration has been exercised in recorded local live runs. Claude Code is experimental and currently blocked pending integration review and end-to-end verification. Cross-agent orchestration is covered by automated scenarios; a live cross-provider handoff remains unverified.
+> Codex and Claude Code both run inside Continuum on your own ChatGPT and Claude plans, and both have been exercised in recorded local live runs. Cross-agent orchestration is covered by automated scenarios; a live cross-provider handoff remains unverified.
 
 ## What Continuum brings together
 
@@ -102,26 +102,34 @@ When no agent is eligible, the task pauses with its recorded state preserved.
 
 | Provider | Integration | Status |
 |---|---|---|
-| **OpenAI Codex** | `codex app-server` over JSON-RPC | Exercised in recorded local live runs |
-| **Claude Code** | Manual: opens your installed CLI in Terminal for you to use | Available ("Copy and open Claude Code") |
-| **Claude Code** | Automatic: headless CLI with streamed events | Disabled until Anthropic approves it in writing; never run live |
-| **Cursor** | Planned adapter | Not implemented |
+| **OpenAI Codex** | Local `codex app-server` | Existing automatic project execution |
+| **Claude Code** | Local `claude -p`, two-way stream JSON, hidden | Runs in code projects and on the dashboard; exercised in live runs |
+| **Additional ACP adapters** | Local ACP v1 over stdio | Configurable for Claude Code / Codex subscription-backed adapters; experimental |
+| **Other coding apps** | Require a compatible local CLI or ACP adapter | No universal GUI embedding or automatic compatibility |
 
-The repository records successful Codex runs with CLI version `0.175.0`. Compatibility across other versions is not yet guaranteed.
+### Use Claude inside Continuum
 
-### What works today
+Install the official Claude Code CLI and sign in through its own login once. In a code project, select **Claude Code**, type your request and send it. Continuum submits the prompt, displays responses and tool approval cards, and records changes. You do not need to keep a separate Claude terminal open or copy handoff prompts. API-key and cloud-provider authentication are rejected by the subscription-only path.
 
-| Flow | Status |
-|---|---|
-| Prompt once in Continuum and Codex does the work, with approvals, cancellation and recovery | **Works.** Exercised in live local runs. |
-| Codex runs out of usage and Continuum hands the task to Claude Code automatically, on your Claude subscription | **Not available.** Anthropic's published guidance doesn't permit it without Anthropic's approval (see below), so automatic Claude runs are disabled. A handoff only goes to an agent that's allowed to run; otherwise the task pauses with its progress saved. |
-| Continue a project yourself in Claude Code, from a handoff Continuum prepares | **Works.** You paste and send the handoff in Claude Code yourself. This is not an automatic handoff: Continuum doesn't see that session, and you bring the work back with "I worked outside Continuum". |
-| Copy a handoff into the Claude or ChatGPT desktop app | **Works.** |
-| Automatic handoff between two different providers in a live run | **Not verified.** Cross-agent handoffs are covered only by automated tests with simulated agents. |
+For automatic switching between Codex and Claude, enable **Allow automatic handoffs between different permission models** in that project's composer. Codex supplies an OS write sandbox; Claude uses its native tool permissions. Without that opt-in, a handoff that weakens confinement pauses. Subscription checks and tool approvals continue to apply either way. Live cross-provider failover remains unverified.
 
-Anthropic allows products to run the unmodified Claude Code CLI with users signed in to their own accounts, but doesn't permit third-party developers to route requests through a user's Pro or Max plan on their behalf ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). Its [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview) adds that, unless previously approved, third-party developers may not offer claude.ai login or rate limits for their products. Continuum's automatic Claude handoff would build the prompt and submit it to `claude -p` on your subscription, so it stays disabled until Anthropic approves it in writing. The manual route opens Claude Code for you and sends it nothing. Claude Code bills according to how it's signed in; an `ANTHROPIC_API_KEY` in its environment takes precedence over a subscription ([Anthropic: legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+[Anthropic's current subscription guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) says `claude -p` and third-party app usage draw from subscription limits when signed in with a Claude plan. Continuum hosts the user's unmodified local CLI; it does not collect credentials or proxy requests through a server. The old blanket policy block has been removed. Provider extra-usage settings can still affect charges; Continuum cannot verify those settings.
 
-Subscription authentication alone does not guarantee the absence of additional billing. Provider configuration, credit settings, and compatibility limitations are covered in the [provider integration guide](docs/PROVIDER_INTEGRATIONS.md).
+### Connect another compatible agent
+
+Open **Connected agents**, choose the installed ACP executable, enter its arguments as a JSON array, and choose its subscription provider. Restart after current tasks finish. The adapter then appears in the project agent selector. Install only an adapter you trust to use your existing provider login and native permissions. ACP itself cannot verify billing; checking the official CLI's sign-in does not prove a custom adapter uses that account. API-only adapters and arbitrary desktop apps are not supported by this subscription configuration.
+
+The client supports ACP v1 initialization, sessions, prompts, text/tool updates, single-use permissions and cancellation. It does not expose client filesystem or terminal RPCs, so adapters requiring those capabilities are not yet compatible. Custom adapters use their own tools and are not OS-sandboxed by Continuum.
+
+### Verification and remaining limits
+
+- Claude Code 2.1.341 on a Claude Pro plan, live (2026-12-12): a code-project task completed after an approved `Write` (including final shutdown verification), and dashboard tasks stayed inside the shared files while Continuum refused every attempt to reach a private file, a symlink, a hard link or a write outside its working folder. Cancelling stopped it in about 7 seconds. Details: [ADR 0008](docs/adr/0008-general-desktop-access.md).
+- Claude runs in the background with no Terminal window. Continuum removes `ANTHROPIC_API_KEY` and related variables before starting it, so it uses your plan sign-in, never per-use API billing.
+- Usage: the top bar shows remaining 5-hour and weekly usage for both plans. Claude's comes from Claude Code's own `/usage`, which makes no model call and costs nothing.
+- ACP transport has automated coverage; no third-party ACP adapter has been live-certified here.
+- Optional manual handoff remains available under **Continue elsewhere**.
+
+See the [provider integration guide](docs/PROVIDER_INTEGRATIONS.md) for permission and billing details.
 
 ## Architecture
 
@@ -137,7 +145,7 @@ flowchart TD
 
     Engine --> Eligibility["Provider eligibility"]
     Eligibility --> Codex["Codex adapter"]
-    Eligibility --> Claude["Claude adapter: automatic runs blocked"]
+    Eligibility --> Claude["Claude adapter: local CLI"]
 
     Codex --> Supervision["Process supervision"]
     Claude --> Supervision
@@ -150,7 +158,7 @@ flowchart TD
     Engine <--> Storage["SQLite memory and events"]
 ```
 
-The diagram includes the implemented automatic Claude execution path, which remains blocked. The manual "Copy and open Claude Code" route doesn't go through the orchestrator: it opens Claude Code in Terminal for you.
+Both built-in adapters run through the orchestrator. The optional manual "Copy and open Claude Code" route opens a separate Terminal session.
 
 See the [architecture guide](docs/ARCHITECTURE.md) and [architecture decision records](docs/adr/) for component contracts, persistence, and execution boundaries.
 
@@ -161,12 +169,30 @@ See the [architecture guide](docs/ARCHITECTURE.md) and [architecture decision re
 | Route | Status |
 |---|---|
 | Download a ready-made installer | **Not available.** The [v0.1.0-alpha.1 release](https://github.com/adarsharyamaan15/Continuum/releases/tag/v0.1.0-alpha.1) is source-only, with no app or DMG attached. |
-| Build from source on macOS | **Supported.** This is how to install Continuum today. |
+| One-click installer in this repository (`Install Continuum.command`) | **Supported on macOS.** It builds Continuum from source on your Mac and installs it. This is the simplest route today. |
+| Build from source by hand on macOS | **Supported.** The same steps the installer runs, shown below. |
 | Build from source on Windows or Linux | Not tested. The core engine has CI jobs for both, but the desktop app has only been built and used on macOS. |
 
 **Tested on:** macOS 27.0.1 on Apple Silicon (arm64), with Rust 1.100.1, Node.js 22.11, Codex CLI 0.175.0. Intel Macs haven't been tested.
 
 Apps you build yourself aren't signed with an Apple Developer ID or notarized. macOS opens them on the Mac that built them, because they never carry the download quarantine flag. If you copy a self-built app to another Mac, macOS will refuse to open it from an unidentified developer; build it on that Mac instead.
+
+### Quick install
+
+```bash
+git clone https://github.com/adarsharyamaan15/Continuum.git
+```
+
+Then open the `Continuum` folder in Finder and double-click **Install Continuum.command**. In Terminal, it:
+
+1. checks for the Xcode Command Line Tools, Rust and Node.js 22, and offers to install any that are missing using each tool's official installer. It asks first. Xcode's tools use Apple's own installer window, so run the installer again once that finishes;
+2. builds Continuum (a few minutes the first time);
+3. copies `Continuum.app` into Applications, asking before it replaces an existing copy. Your projects and settings are kept;
+4. checks whether the Codex CLI and Claude Code are installed, then opens Continuum.
+
+If you downloaded the repository as a ZIP instead of cloning it, macOS treats the installer as an app from the internet and blocks it. Open **System Settings → Privacy & Security**, click **Open Anyway** next to "Install Continuum.command", and confirm. Cloning with Git avoids this. To update later, run `git pull` in the folder and double-click the installer again.
+
+The sections below do the same thing by hand.
 
 ### 1. Install the prerequisites
 
@@ -193,7 +219,7 @@ If `cargo` isn't found, restart Terminal. If you installed Rust with Homebrew's 
 | To… | You need | Install and sign in |
 |---|---|---|
 | Run tasks automatically in Continuum | **Codex CLI**, signed in with ChatGPT | [OpenAI's Codex CLI instructions](https://developers.openai.com/codex/cli). Sign in by running `codex` once in Terminal and choosing *Sign in with ChatGPT*. |
-| Continue a project yourself in Claude Code | **Claude Code**, with a Claude plan that includes it | [Anthropic's Claude Code setup](https://code.claude.com/docs/en/setup). Sign in by running `claude` once and following its browser prompts. |
+| Run project tasks with Claude Code | **Claude Code**, with a Claude plan that includes it | [Anthropic's Claude Code setup](https://code.claude.com/docs/en/setup). Sign in by running `claude` once and following its browser prompts. |
 
 Continuum never asks for or stores your provider credentials; sign-in always happens in the provider's own CLI.
 
@@ -229,15 +255,32 @@ cp -R src-tauri/target/release/bundle/macos/Continuum.app /Applications/
 
 Open it from Launchpad, Spotlight or the Applications folder. Continuum keeps its database in `~/Library/Application Support/dev.continuum.desktop/`.
 
-### 4. Your first project
+### 4. Your first task in the command center
 
-1. Open Continuum. It always opens on the dashboard; your projects are listed in the sidebar, and clicking the Continuum name takes you back to the dashboard. The **Agents** panel shows whether Codex and Claude Code are installed and signed in, with automatic runs and continuing in Claude Code yourself shown separately. Click **Refresh** after signing in to either.
-2. Click **New project**, choose a project folder (empty or an existing codebase) and give it a name.
-3. Then either:
-   - **Start a Codex task:** type what you want built or changed and send it. Codex works in the project folder, and you'll be asked before anything outside it.
-   - **Continue in Claude Code yourself:** click **Continue elsewhere**, review the handoff message, and choose which project memory is included through the memory panel's sharing switches. Click **Copy and open Claude Code**. Terminal opens your installed Claude Code in the project folder and waits. Paste the message (Cmd+V) and press Return. Continuum doesn't send anything to Claude Code and can't see that session.
+1. Open Continuum. With no code project open, it fills the window with the **command center**: a desk scene with a large main display in the middle, agent screens on both sides, and a console on the desk. The top bar shows Codex's remaining usage and a status light for each agent. A fresh install starts with one Codex screen and one Claude screen.
+2. Click a screen to choose who gets your request. **ADD AGENT** adds another screen: pick Claude Code or Codex and a role (30 built-in roles, from frontend developer and DevOps engineer to researcher, prompt engineer and error corrector). **ROLES** in the top bar lets you write your own roles and skills. ⚙ under a screen changes it. You can also start a request with "Codex," or "Claude," to choose for that one request.
+3. In the console, click **FILES** or **FOLDER** to share something. For each item you choose:
+   - **Read**: Continuum may open it;
+   - **Share with agents**: its contents may be sent to OpenAI or Anthropic when you ask;
+   - **Allow changes** (folders only): Continuum may save results into it and move files within it. It asks before overwriting anything and never deletes.
+
+   The agents can read only what you share. Codex is confined by its sandbox; Claude has only file tools, and Continuum answers each of its file requests from your grants.
+4. Type what you want, for example "Summarize these reports into index.md", and press **START** (or ⌘↩). The screen animates while its agent works; progress, refused access attempts and the answer appear on the main display. Several screens can work at the same time. **Stop** ends a task.
+5. Results are written to a private folder first. If you allowed changes to exactly one folder, new files are saved there automatically; otherwise choose **Save to…**. Moves the agent proposes are applied inside folders you allowed to change.
+6. The **cabinet** on the right of the desk (or **ACCESS** in the top bar) opens the access drawer: change or revoke what you shared, and add apps such as TextEdit to get **Open** buttons. Revoking stops tasks using that item and discards their pending changes; it can't recall content already sent. The **bookshelf** on the left (or **PROJECTS**) opens your code projects.
+
+7. To have several agents work together, switch on **TEAM** in the console and send one request. The selected screen plans the work across your screens; steps that don't depend on each other run at the same time, and each step receives its prerequisites' summaries, notes and files. The team board on the main display shows every step's owner and status, with **STOP TEAM** and **RESUME** (which re-runs only unfinished steps).
+
+If a screen's agent isn't ready, its task waits with the reason and offers to give it to the other agent. It never switches on its own. The top bar shows how much of each plan's 5-hour and weekly usage is left, for Codex and Claude.
+
+### 5. Code projects
+
+1. Click **New project**, choose a project folder (empty or an existing codebase) and give it a name.
+2. Open it from the **PROJECTS** drawer; it opens inside the command center (✕ on the project chip closes it). Then either:
+   - **Run a task:** pick a screen, type what you want built or changed in the console and press **START**; the screen's agent (and role) works on it. Codex works in the project folder inside its sandbox; each tool Claude wants to use appears as an approval card.
+   - **Continue in Claude Code yourself (optional):** click **Continue elsewhere**, review the handoff message, and choose which project memory is included through the memory panel's sharing switches. Click **Copy and open Claude Code**. Terminal opens your installed Claude Code in the project folder and waits. Paste the message (Cmd+V) and press Return. Continuum doesn't send anything to Claude Code and can't see that session.
    - **Continue in the Claude or ChatGPT desktop app:** in the same window, click **Copy message** and paste it into a new chat.
-4. When you come back from Claude Code or another app, click **I worked outside Continuum**. Continuum compares the project folder with its last snapshot and records the changed files, plus any note you add, so the next agent knows what happened. It records only what it can see in the folder; it doesn't know what you sent or whether the work was finished.
+3. When you come back from Claude Code or another app, click **I worked outside Continuum**. Continuum compares the project folder with its last snapshot and records the changed files, plus any note you add, so the next agent knows what happened. It records only what it can see in the folder; it doesn't know what you sent or whether the work was finished.
 
 If Claude Code isn't installed or Terminal can't be opened, the handoff window keeps the message available to copy and shows the exact commands to run by hand.
 
@@ -342,7 +385,7 @@ Continuum executes coding agents against local source code. Its protections have
 
 - **Process supervision is not an OS sandbox.** A silent descendant that escapes supervision before being observed may remain undetected.
 - **Snapshot coverage is bounded.** Files over 5 MiB and excluded directories are skipped, with a cap of 50,000 files.
-- **Provider permission models differ.** Continuum never runs Claude Code automatically. When you open Claude Code yourself, its own permission prompts apply, and Continuum sees only the file changes you record afterwards.
+- **Provider permission models differ.** Codex runs inside an OS sandbox. Claude Code uses its own permission system: in code projects each of its tool requests becomes an approval card; on the dashboard Continuum answers them itself from your grants, and Claude has only file tools.
 - **Billing checks have limits.** Subscription sign-in does not rule out additional charges under every provider configuration.
 - **Secret redaction is best-effort.** Unknown credential formats may be missed.
 - **External side effects require review.** The operation ledger records the commands Codex reports and asks you to review uncertain ones before work is redone, but it can't see inside scripts or subprocesses and doesn't prevent duplicates. Review interrupted work before retrying migrations, deployments, or other external actions.
@@ -354,7 +397,6 @@ Read the [security model](docs/SECURITY.md) before using Continuum on sensitive 
 
 Development priorities include:
 
-- Reviewing and verifying the Claude Code integration.
 - Exercising a live cross-provider handoff.
 - Agent-proposed multi-step plans and finer handoff boundaries.
 - Improved quota assessment and context preparation.

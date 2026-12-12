@@ -9,12 +9,18 @@
 //! - State transitions are compare-and-set (`WHERE state = ?from`) and are
 //!   validated against the state machine before they are written.
 
+mod desk;
 mod operations;
 mod projects;
+mod roles;
 mod schema;
+mod team;
 
+pub use desk::{DeskAction, DeskEvent, DeskTask, TERMINAL_DESK_STATES};
 pub use operations::{OperationRecord, OperationReport};
 pub use projects::{ImportFailure, MemoryRecord, NewMemory, ProjectRecord};
+pub use roles::{RoleDraft, Seat, MAX_SEATS};
+pub use team::{NewStep, TeamRun, TERMINAL_TEAM_STATES};
 
 use continuum_core::{
     generate_id, AgentId, ApprovalId, CheckpointId, Clock, Decision, GrantScope, Millis, ProjectId,

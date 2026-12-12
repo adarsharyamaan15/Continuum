@@ -16,6 +16,7 @@
 //! detects any file whose content differs from what was observed.
 
 mod git;
+pub mod grants;
 mod snapshot;
 
 pub use git::GitState;

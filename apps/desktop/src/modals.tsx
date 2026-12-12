@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type ImportPreview, type Project } from "./api";
+import { acpApi, type AcpAgentConfig, api, errorText, type ImportPreview, type Project } from "./api";
 
 function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
@@ -30,8 +30,8 @@ function FolderField({ folder, setFolder }: { folder: string; setFolder: (f: str
         <button onClick={() => void pickFolder().then((f) => f && setFolder(f))}>Choose…</button>
       </div>
       <span className="muted tiny">
-        Agents can only change files inside this folder. Pick an empty folder for something new, or an existing
-        codebase.
+        This is the agent’s working folder. Access outside it depends on the selected agent’s permissions.
+        Pick an empty folder for something new, or an existing codebase.
       </span>
     </div>
   );
@@ -307,4 +307,42 @@ export function SyncModal(props: { projectId: string; onClose: () => void }) {
       {error && <div className="banner error">{error}</div>}
     </Modal>
   );
+}
+
+export function AgentsModal({ onClose }: { onClose: () => void }) {
+  const [configs, setConfigs] = useState<AcpAgentConfig[]>([]);
+  const [name, setName] = useState("");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("[]");
+  const [provider, setProvider] = useState<"claude_code" | "codex">("claude_code");
+  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { acpApi.list().then((value) => { setConfigs(value); setLoaded(true); }).catch((e) => setError(errorText(e))); }, []);
+  const save = async (next: AcpAgentConfig[]) => {
+    setBusy(true); setError("");
+    try { await acpApi.save(next); setConfigs(next); setSaved(true); }
+    catch (e) { setError(errorText(e)); }
+    finally { setBusy(false); }
+  };
+  const add = async () => {
+    try {
+      const parsed: unknown = JSON.parse(args);
+      if (!Array.isArray(parsed) || parsed.some((a) => typeof a !== "string")) throw new Error("Arguments must be a JSON array of strings.");
+      await save([...configs, { id: crypto.randomUUID(), name: name.trim(), command, args: parsed, subscription_provider: provider }]);
+    } catch (e) { setError(errorText(e)); }
+  };
+  return <Modal title="Connected agents" onClose={onClose} wide>
+    <p className="muted small">Codex and Claude Code use their installed CLIs. To connect another interface for those providers, choose an installed ACP adapter below.</p>
+    <p className="muted small">Choose a trusted adapter that uses the selected provider’s existing subscription login. ACP does not report billing or enforce a filesystem sandbox. Custom adapters run with their own native tools and permissions, and are available for code projects.</p>
+    {configs.map((c) => <div className="row" key={c.id}><span>{c.name}</span><button disabled={busy} onClick={() => void save(configs.filter((x) => x.id !== c.id))}>Remove</button></div>)}
+    <label className="field">Name<input value={name} onChange={(e) => setName(e.target.value)} placeholder="Claude ACP" /></label>
+    <label className="field">Installed executable<div className="row"><input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="/absolute/path/to/agent" /><button onClick={() => void open({ multiple: false, title: "Choose an installed ACP adapter" }).then((path) => { if (typeof path === "string") setCommand(path); }).catch((e) => setError(errorText(e)))}>Choose…</button></div></label>
+    <label className="field">Arguments (JSON array)<input value={args} onChange={(e) => setArgs(e.target.value)} placeholder={'["--acp"]'} /></label>
+    <label className="field">Subscription login<select value={provider} onChange={(e) => setProvider(e.target.value as "claude_code" | "codex")}><option value="claude_code">Claude Code</option><option value="codex">Codex</option></select></label>
+    {error && <div className="banner error">{error}</div>}
+    {saved && <p className="muted small">Saved. Restart Continuum after current tasks finish to apply these changes.</p>}
+    <button className="primary" disabled={!loaded || busy || !name.trim() || !command} onClick={() => void add()}>{busy ? "Saving…" : "Add trusted adapter"}</button>
+  </Modal>;
 }

@@ -11,10 +11,11 @@ import {
   type Project,
   type ProjectDetail,
 } from "./api";
-import { agentLabel, describe, resetsIn, windowLabel, type FeedItem } from "./feed";
-import { HandoffModal, ImportModal, NewProjectModal, SyncModal } from "./modals";
+import { agentLabel, describe, type FeedItem } from "./feed";
+import { DeskScreen } from "./desk";
+import { AgentsModal, HandoffModal, ImportModal, NewProjectModal, SyncModal } from "./modals";
 
-type Modal = "new" | "import" | "handoff" | "sync" | null;
+type Modal = "agents" | "new" | "import" | "handoff" | "sync" | null;
 
 export default function App() {
   const [agents, setAgents] = useState<AgentStatus[] | null>(null);
@@ -97,63 +98,9 @@ export default function App() {
     setSelected(project.id);
   };
 
-  return (
-    <div className="shell">
-      <aside className="sidebar">
-        <button className="brand" onClick={() => setSelected(null)} title="Back to the dashboard">
-          <div className="logo" aria-hidden />
-          <div>
-            <h1>Continuum</h1>
-          </div>
-        </button>
-        <div className="side-actions">
-          <button className="primary" onClick={() => setModal("new")}>+ New project</button>
-          <button onClick={() => setModal("import")}>Import a chat</button>
-        </div>
-        <div className="side-label">Projects</div>
-        <nav className="project-list">
-          {projects.length === 0 && <p className="muted small pad">No projects yet.</p>}
-          {projects.map((p) => (
-            <button
-              key={p.id}
-              className={`project-item ${p.id === selected ? "active" : ""}`}
-              onClick={() => setSelected(p.id)}
-            >
-              <span className="project-name">
-                {p.name}
-                {approvals.some((a) => a.project_id === p.id) && (
-                  <span className="tag attention" title="Waiting for your answer">needs you</span>
-                )}
-              </span>
-              <span className="muted tiny ellipsis">{p.root}</span>
-            </button>
-          ))}
-        </nav>
-        <AgentsPanel agents={agents} onRefresh={refreshAgents} />
-      </aside>
-
-      <main className="main">
-        {error && (
-          <div className="banner error" onClick={() => setError(null)}>
-            {error} <span className="muted">(click to dismiss)</span>
-          </div>
-        )}
-        {!detail ? (
-          <Welcome onNew={() => setModal("new")} onImport={() => setModal("import")} />
-        ) : (
-          <ProjectScreen
-            detail={detail}
-            agents={agents ?? []}
-            approvals={approvals.filter((a) => a.project_id === detail.project.id)}
-            onApprovalAnswered={(id) => setApprovals((prev) => prev.filter((a) => a.request_id !== id))}
-            onChanged={() => refreshDetail(detail.project.id)}
-            onError={setError}
-            onHandoff={() => setModal("handoff")}
-            onSync={() => setModal("sync")}
-          />
-        )}
-      </main>
-
+  const modals = (
+    <>
+      {modal === "agents" && <AgentsModal onClose={() => setModal(null)} />}
       {modal === "new" && <NewProjectModal onClose={() => setModal(null)} onCreated={openProject} />}
       {modal === "import" && <ImportModal onClose={() => setModal(null)} onCreated={openProject} />}
       {modal === "handoff" && detail && (
@@ -168,224 +115,137 @@ export default function App() {
           }}
         />
       )}
-    </div>
+    </>
   );
-}
 
-function AgentsPanel({ agents, onRefresh }: { agents: AgentStatus[] | null; onRefresh: () => void }) {
+  // The command center fills the whole window, with or without a project.
+  const deskProps = {
+    agents,
+    onRefreshAgents: refreshAgents,
+    onNewProject: () => setModal("new" as const),
+    onImport: () => setModal("import" as const),
+    projects,
+    needsYou: projects.filter((p) => approvals.some((a) => a.project_id === p.id)).map((p) => p.id),
+    onOpenProject: (id: string) => setSelected(id),
+    onConnectedAgents: () => setModal("agents" as const),
+    appError: error,
+    onDismissAppError: () => setError(null),
+  };
   return (
-    <div className="agents-panel">
-      <div className="side-label row">
-        <span>Agents</span>
-        <button className="link tiny" onClick={onRefresh}>Refresh</button>
-      </div>
-      {agents === null && <p className="muted small pad">Checking…</p>}
-      {agents?.map((a) => (
-        <div key={a.id} className={`agent-card ${a.id}`}>
-          <div className="row">
-            <span className="agent-name">
-              {a.name} {a.experimental && <span className="tag">experimental</span>}
-            </span>
-            <span className={`status-dot ${a.status}`} title={a.detail} />
-          </div>
-          <div className="muted tiny">
-            {a.manual && "Automatic runs: "}
-            {a.status === "ready" ? "Ready" : a.status === "blocked" ? "Blocked" : a.detail}
-          </div>
-          {a.billing && <div className="tiny billing">{a.billing}</div>}
-          {a.blockers.map((b) => (
-            <div key={b} className="tiny blocker">{b}</div>
-          ))}
-          {a.warnings.map((w) => (
-            <div key={w} className="tiny muted">Note: {w}</div>
-          ))}
-          {a.usage.map((u) => (
-            <div key={u.window} className="usage">
-              <div className="bar">
-                <div
-                  className={`fill ${u.percent >= 85 ? "high" : u.percent >= 60 ? "mid" : "low"}`}
-                  style={{ width: `${Math.min(u.percent, 100)}%` }}
-                />
-                <div className="threshold" title="Continuum hands off at 85%" />
-              </div>
-              <div className="tiny muted row">
-                <span>{windowLabel(u.window)}: {u.percent}%</span>
-                <span>{resetsIn(u.resets_at)}</span>
-              </div>
-            </div>
-          ))}
-          {a.manual && (
-            <div className={`tiny manual ${a.manual.available ? "available" : ""}`}>
-              <strong>Continue in Claude Code yourself: </strong>
-              {a.manual.detail}
-            </div>
-          )}
-          {a.id === "claude-code" && a.status === "not_installed" && (
-            <div className="tiny muted hint">
-              Install Claude Code with Anthropic's instructions at <code>code.claude.com/docs/en/setup</code>, then
-              refresh. Until then you can still copy the handoff into the Claude or ChatGPT app.
-            </div>
-          )}
-          {a.id === "codex" && a.status === "not_signed_in" && (
-            <div className="tiny muted hint">
-              Run <code>codex login</code> in Terminal to sign in with ChatGPT, then refresh.
-            </div>
-          )}
-        </div>
-      ))}
-    </div>
+    <>
+      {detail ? (
+        <ProjectStage
+          deskProps={deskProps}
+          detail={detail}
+          approvals={approvals.filter((a) => a.project_id === detail.project.id)}
+          onApprovalAnswered={(id) => setApprovals((prev) => prev.filter((a) => a.request_id !== id))}
+          onChanged={() => refreshDetail(detail.project.id)}
+          onError={setError}
+          onHandoff={() => setModal("handoff")}
+          onSync={() => setModal("sync")}
+          onClose={() => setSelected(null)}
+        />
+      ) : (
+        <DeskScreen {...deskProps} />
+      )}
+      {modals}
+    </>
   );
 }
 
-function Welcome({ onNew, onImport }: { onNew: () => void; onImport: () => void }) {
-  return (
-    <div className="welcome">
-      <div className="workspace-cover">
-        <div className="cover-copy">
-          <h2>Your workspace</h2>
-          <p>Keep your code, conversations, and agent handoffs together.</p>
-        </div>
-      </div>
-      <div className="welcome-actions">
-        <button className="card-button" onClick={onNew}>
-          <span className="action-icon" aria-hidden="true">+</span>
-          <strong>New project</strong>
-          <span className="muted small">Start with an empty folder or an existing codebase.</span>
-        </button>
-        <button className="card-button" onClick={onImport}>
-          <span className="action-icon" aria-hidden="true">↙</span>
-          <strong>Import a conversation</strong>
-          <span className="muted small">Bring a ChatGPT or Claude conversation into your project.</span>
-        </button>
-      </div>
-    </div>
-  );
-}
-
-interface ProjectScreenProps {
+/** A code project worked on inside the command center. */
+function ProjectStage(props: {
+  deskProps: Omit<React.ComponentProps<typeof DeskScreen>, "project">;
   detail: ProjectDetail;
-  agents: AgentStatus[];
   approvals: Approval[];
   onApprovalAnswered: (requestId: string) => void;
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
   onHandoff: () => void;
   onSync: () => void;
-}
-
-function ProjectScreen(props: ProjectScreenProps) {
-  const { detail, agents, approvals } = props;
+  onClose: () => void;
+}) {
+  const { detail, approvals } = props;
   const { project } = detail;
-  const [draft, setDraft] = useState("");
-  const [agent, setAgent] = useState(project.agent);
-  const [sending, setSending] = useState(false);
-  useEffect(() => setAgent(project.agent), [project.id, project.agent]);
-
-  const activeTask = [...detail.tasks].reverse().find((t) =>
-    !["completed", "failed", "cancelled", "paused", "interrupted"].includes(t.state),
+  const activeTask = [...detail.tasks].reverse().find(
+    (t) => !["completed", "failed", "cancelled", "paused", "interrupted"].includes(t.state),
   );
-  const busy = detail.running || !!activeTask || sending;
-
-  const send = async () => {
-    if (!draft.trim() || busy) return;
-    setSending(true);
-    try {
-      await api.sendMessage(project.id, draft, agent);
-      setDraft("");
-      await props.onChanged();
-    } catch (e) {
-      props.onError(errorText(e));
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const chooseAgent = (value: string) => {
-    setAgent(value);
-    api.setProjectAgent(project.id, value).catch((e) => props.onError(errorText(e)));
-  };
-
-  return (
-    <div className="project">
-      <header className="project-head">
-        <div>
-          <h2>{project.name}</h2>
-          <div className="muted tiny ellipsis">{project.root}</div>
-        </div>
-        <div className="head-actions">
-          <button onClick={props.onHandoff} title="Continue this project yourself in Claude Code, or in the Claude or ChatGPT app">
-            Continue elsewhere
-          </button>
-          <button onClick={props.onSync} title="Tell Continuum about work you did outside it">
-            I worked outside Continuum
-          </button>
-        </div>
-      </header>
-
-      <div className="project-body">
-        <section className="conversation">
-          <Conversation detail={detail} onResume={async (taskId) => {
-            try {
-              await api.resumeTask(taskId);
-              await props.onChanged();
-            } catch (e) {
-              props.onError(errorText(e));
-            }
-          }} />
-
-          {approvals.map((a) => (
-            <ApprovalCard
-              key={a.request_id}
-              approval={a}
-              operations={props.detail.tasks.flatMap((t) => t.operations)}
-              onAnswered={() => props.onApprovalAnswered(a.request_id)}
-            />
-          ))}
-
-          <div className="composer">
-            <textarea
-              value={draft}
-              placeholder={busy ? "Working… you can type your next request." : "What should be done next? (⌘↵ to send)"}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send();
-              }}
-            />
-            <div className="composer-bar">
-              <label className="muted small">
-                Agent{" "}
-                <select value={agent} onChange={(e) => chooseAgent(e.target.value)}>
-                  <option value="auto">Auto (best available)</option>
-                  {agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name}
-                      {a.experimental ? " (experimental)" : ""}
-                      {a.status === "blocked" ? " · blocked" : a.status !== "ready" ? ` · ${a.detail.toLowerCase()}` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span className="muted tiny">
-                {agent === "auto"
-                  ? "Continuum picks the healthiest agent and hands off when one runs low."
-                  : `${agentLabel(agent)} goes first; another agent takes over if it can't continue.`}
-              </span>
-              {activeTask ? (
-                <button className="danger" onClick={() => api.cancelTask(activeTask.id).catch((e) => props.onError(errorText(e)))}>
-                  Stop
-                </button>
-              ) : (
-                <button className="primary" disabled={!draft.trim() || busy} onClick={() => void send()}>
-                  {sending ? "Starting…" : "Send"}
-                </button>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <MemoryPanel projectId={project.id} memory={detail.memory} onChanged={props.onChanged} onError={props.onError} />
+  const busy = detail.running || !!activeTask;
+  const main = (
+    <>
+      <Conversation
+        detail={detail}
+        onResume={async (taskId) => {
+          try {
+            await api.resumeTask(taskId);
+            await props.onChanged();
+          } catch (e) {
+            props.onError(errorText(e));
+          }
+        }}
+      />
+      {approvals.map((a) => (
+        <ApprovalCard
+          key={a.request_id}
+          approval={a}
+          operations={detail.tasks.flatMap((t) => t.operations)}
+          onAnswered={() => props.onApprovalAnswered(a.request_id)}
+        />
+      ))}
+    </>
+  );
+  const tools = (
+    <div className="project-tools">
+      <div className="drawer-item static">
+        <span className="project-name">{project.name}</span>
+        <span className="tiny muted ellipsis" title={project.root}>{project.root}</span>
       </div>
+      <div className="drawer-actions">
+        <button onClick={props.onHandoff} title="Continue this project yourself in Claude Code, or in the Claude or ChatGPT app">
+          CONTINUE ELSEWHERE
+        </button>
+        <button onClick={props.onSync} title="Tell Continuum about work you did outside it">
+          I WORKED OUTSIDE CONTINUUM
+        </button>
+      </div>
+      <label className="check tiny" title="Codex has an OS write sandbox; Claude uses its own permission system. Allowing this lets a task move between them automatically; subscription checks and approvals still apply.">
+        <input
+          type="checkbox"
+          checked={project.allow_mixed_handoffs}
+          disabled={busy}
+          onChange={(e) =>
+            void api
+              .setProjectHandoffs(project.id, e.target.checked)
+              .then(() => props.onChanged())
+              .catch((err) => props.onError(errorText(err)))
+          }
+        />
+        <span>Allow automatic handoffs between Codex and Claude</span>
+      </label>
+      <MemoryPanel projectId={project.id} memory={detail.memory} onChanged={props.onChanged} onError={props.onError} />
     </div>
+  );
+  return (
+    <DeskScreen
+      {...props.deskProps}
+      project={{
+        id: project.id,
+        name: project.name,
+        root: project.root,
+        main,
+        tools,
+        busy,
+        canStop: !!activeTask,
+        onSend: async (text, agent, roleId) => {
+          await api.sendMessage(project.id, text, agent, roleId);
+          await props.onChanged();
+        },
+        onStop: () => {
+          if (activeTask) api.cancelTask(activeTask.id).catch((e) => props.onError(errorText(e)));
+        },
+        onClose: props.onClose,
+      }}
+    />
   );
 }
 

@@ -63,34 +63,6 @@ pub struct AgentStatusView {
     warnings: Vec<String>,
     /// How the capability claims were established: live, documented or simulated.
     verification: String,
-    /// Whether the user can continue a project in this agent themselves
-    /// ("Copy and open Claude Code"), separate from automatic runs. `None` for agents
-    /// without a manual route.
-    manual: Option<ManualHandoffView>,
-}
-
-#[derive(Serialize)]
-pub struct ManualHandoffView {
-    available: bool,
-    detail: String,
-}
-
-/// Manual Claude Code handoff needs only the installed CLI; sign-in happens
-/// in Claude Code itself. Independent of the automatic adapter's status.
-fn claude_manual_handoff(installed: Option<&Path>) -> ManualHandoffView {
-    match installed {
-        Some(path) => ManualHandoffView {
-            available: true,
-            detail: format!(
-                "Available ({}). It opens in Terminal for you to use, and asks you to sign in if needed.",
-                path.display()
-            ),
-        },
-        None => ManualHandoffView {
-            available: false,
-            detail: "Install Claude Code to continue projects in it yourself.".into(),
-        },
-    }
 }
 
 fn status_of(availability: &Availability) -> (String, String) {
@@ -160,7 +132,6 @@ async fn agent_status(
         blockers,
         warnings,
         verification: format!("{:?}", caps.verification).to_lowercase(),
-        manual: None,
     }
 }
 
@@ -186,17 +157,49 @@ pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentSta
         })
         .collect();
     let codex = agent_status(state.codex.as_ref(), "Codex", false, usage, &home).await;
-    let mut claude = agent_status(
+    // Claude runs inside Continuum through the user's own Claude Code CLI;
+    // its usage comes from Claude Code's own `/usage` (no model call).
+    let claude_usage = state
+        .claude
+        .read_usage()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            Some(UsageView {
+                window: r.window,
+                percent: r.used_percent?,
+                resets_at: r.resets_at,
+            })
+        })
+        .collect();
+    let claude = agent_status(
         state.claude.as_ref(),
         "Claude Code",
-        true,
-        Vec::new(),
+        false,
+        claude_usage,
         &home,
     )
     .await;
-    let installed = continuum_agents::discovery::find_on_path("claude");
-    claude.manual = Some(claude_manual_handoff(installed.as_deref()));
-    Ok(vec![codex, claude])
+    let mut statuses = vec![codex, claude];
+    for adapter in &state.acp {
+        statuses.push(
+            agent_status(
+                adapter.as_ref(),
+                &adapter.descriptor().display_name,
+                true,
+                Vec::new(),
+                &home,
+            )
+            .await,
+        );
+    }
+    if let Some(error) = &state.acp_error {
+        if let Some(status) = statuses.first_mut() {
+            status.warnings.push(format!("ACP settings: {error}"));
+        }
+    }
+    Ok(statuses)
 }
 
 // ---------------------------------------------------------------- projects
@@ -207,10 +210,14 @@ pub struct ProjectView {
     name: String,
     root: String,
     agent: String,
+    allow_mixed_handoffs: bool,
 }
 
 fn project_view(p: &ProjectRecord) -> ProjectView {
     ProjectView {
+        allow_mixed_handoffs: p.settings["security"]["allow_weaker_handoff"]
+            .as_bool()
+            .unwrap_or(false),
         id: p.id.to_string(),
         name: p.name.clone(),
         root: p.root.display().to_string(),
@@ -292,7 +299,11 @@ pub fn set_project_agent(
     project_id: String,
     agent: String,
 ) -> CmdResult<()> {
-    let agent = validate::agent_choice(&agent)?;
+    let agent = if state.acp.iter().any(|a| a.id().as_str() == agent) {
+        agent
+    } else {
+        validate::agent_choice(&agent)?
+    };
     let project = require_project(&state, &project_id)?;
     let id = project.id;
     let mut settings = project.settings;
@@ -300,6 +311,29 @@ pub fn set_project_agent(
     state
         .store
         .set_project_settings(&id, &settings)
+        .map_err(text)
+}
+
+#[tauri::command]
+pub fn set_project_handoffs(
+    state: State<'_, AppState>,
+    project_id: String,
+    enabled: bool,
+) -> CmdResult<()> {
+    let project = require_project(&state, &project_id)?;
+    let mut settings = project.settings;
+    let mut requirements: continuum_core::capability::SecurityRequirements = settings
+        .get("security")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(text)?
+        .unwrap_or_default();
+    requirements.allow_weaker_handoff = enabled;
+    settings["security"] = serde_json::to_value(requirements).map_err(text)?;
+    state
+        .store
+        .set_project_settings(&project.id, &settings)
         .map_err(text)
 }
 
@@ -469,6 +503,7 @@ pub fn send_message(
     project_id: String,
     text_input: String,
     agent: String,
+    role_id: Option<String>,
 ) -> CmdResult<String> {
     let request = validate::text(
         "Your request",
@@ -476,7 +511,25 @@ pub fn send_message(
         validate::MAX_REQUEST_CHARS,
         true,
     )?;
-    let agent = validate::agent_choice(&agent)?;
+    // A command-center screen's role travels with the task as its first
+    // constraint, so whichever agent works on it (including after a
+    // handoff) gets the same brief.
+    let role_brief = match role_id.as_deref() {
+        Some(id) => Some(
+            state
+                .store
+                .role(id)
+                .map_err(text)?
+                .ok_or("That role no longer exists.")?
+                .brief(),
+        ),
+        None => None,
+    };
+    let agent = if state.acp.iter().any(|a| a.id().as_str() == agent) {
+        agent
+    } else {
+        validate::agent_choice(&agent)?
+    };
     let project = require_project(&state, &project_id)?.id;
     let preferred = match agent.as_str() {
         "auto" => Vec::new(),
@@ -485,10 +538,13 @@ pub fn send_message(
     let spec = TaskSpec {
         objective: request.clone(),
         acceptance_criteria: vec![AcceptanceCriterion::AllSubtasksCompleted],
-        constraints: vec![
-            "Work only inside the project folder.".into(),
-            "Do not repeat work that is already listed as done.".into(),
-        ],
+        constraints: role_brief
+            .into_iter()
+            .chain([
+                "Work only inside the project folder.".to_owned(),
+                "Do not repeat work that is already listed as done.".to_owned(),
+            ])
+            .collect(),
         subtasks: vec![Subtask {
             id: "request".into(),
             title: request,

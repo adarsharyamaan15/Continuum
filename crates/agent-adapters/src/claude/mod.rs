@@ -1,33 +1,12 @@
-//! Claude Code adapter. **EXPERIMENTAL and NOT YET VERIFIED.**
-//!
-//! Drives the user's own, unmodified `claude` CLI in headless mode
-//! (`claude -p … --output-format stream-json --verbose`). The user installs
-//! Claude Code and signs in through Anthropic's own flow; Continuum never
-//! touches credentials and never uses `--bare` or API keys.
-//!
-//! Policy status (re-checked 2026-12-10): Anthropic's published guidance
-//! doesn't permit a third-party app to send requests through a user's Pro or
-//! Max plan on their behalf, and the Agent SDK overview says third-party
-//! developers may not offer claude.ai login or rate limits for their products
-//! "unless previously approved". Execution therefore stays blocked
-//! ([`INTEGRATION_BLOCKER`]) pending Anthropic's written approval. See
-//! `docs/PROVIDER_INTEGRATIONS.md`.
-//!
-//! The stream format below follows Anthropic's headless docs. Rate-limit
-//! events come from community reports and have not been checked against a
-//! live run, because this adapter has never been run against the real CLI.
-//!
-//! Mapping:
-//! - one Continuum subtask = one `claude -p` invocation; later subtasks
-//!   continue the same session with `--resume <session_id>`;
-//! - safe boundary = the end of an invocation (`result` message);
-//! - cancel = SIGINT to the process, then kill;
-//! - edits are allowed inside the workspace (`--permission-mode acceptEdits`);
-//!   other risky tools are refused by Claude Code's own permission system;
-//! - file changes = on-disk snapshot diff after every invocation.
+//! Hosts the unmodified Claude Code CLI using its bidirectional JSON protocol.
+//! Authentication stays in Claude Code. Each subtask resumes the provider session,
+//! and permission requests are forwarded to Continuum's approval resolver.
 
 pub mod auth;
+pub mod desk;
+mod protocol;
 pub mod stream;
+pub mod usage;
 
 use crate::process::{
     finalize_execution, prepare_agent_command, process_started_event, ChangeTracker,
@@ -49,8 +28,6 @@ use continuum_supervisor::SupervisedProcess;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use stream::StreamItem;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -64,43 +41,27 @@ pub struct ClaudeCodeAdapter {
     clock: Arc<dyn Clock>,
 }
 
-/// Why automatic Claude execution is blocked. Based on Anthropic's legal and
-/// compliance page (read 2026-12-10). It allows products to run the
-/// unmodified Claude Code binary under the Commercial Terms with each user
-/// signing in themselves, but it does not permit third-party developers to
-/// route requests through Free, Pro, Max or Ultra plan credentials on their
-/// users' behalf, and it points developers (Agent SDK included) to API keys
-/// or a cloud provider. Continuum's automatic handoff writes the prompt and
-/// sends it to `claude -p` itself, which that page doesn't clearly allow.
-/// The manual route ("Copy and open Claude Code") opens the official CLI for
-/// the user to drive, and stays available.
-pub const INTEGRATION_BLOCKER: &str = "Anthropic doesn't permit apps to send requests through your Pro or Max \
-plan on your behalf, so Continuum won't run Claude Code for you until Anthropic confirms it's allowed. You can still \
-work in Claude Code yourself: in a project, click \"Continue elsewhere\", then \"Copy and open Claude Code\".";
-
 impl ClaudeCodeAdapter {
-    /// The capability matrix entry for Claude Code (from documentation; the
-    /// adapter has not been exercised against the real CLI).
+    /// Native permission-system capabilities. Initialization, approvals, writes,
+    /// completion and cancellation were exercised live with Claude Code 2.1.341
+    /// on a Claude Pro plan (2026-12-12).
     pub fn capabilities() -> Capabilities {
         Capabilities {
-            integration: IntegrationStatus::Unconfirmed {
-                reason: INTEGRATION_BLOCKER.into(),
+            integration: IntegrationStatus::Permitted {
+                basis: "Local unmodified Claude Code with provider-owned sign-in. Anthropic documents subscription-backed claude -p usage: https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan".into(),
             },
             auth_check: "`claude auth status` (authMethod, apiProvider)".into(),
-            quota_telemetry: TelemetryCapability::WarningsOnly,
+            // Exact usage from `/usage` and stream `rate_limit_event`s.
+            quota_telemetry: TelemetryCapability::Percentages,
             streaming: true,
             interruption: Interruption::Signal,
             graceful_stop: true,
             // Not an OS sandbox: Claude Code's own permission system.
             write_confinement: WriteConfinement::PermissionSystem,
-            // In `-p` mode, actions needing approval are denied (nothing is
-            // routed to Continuum yet).
-            escalations: EscalationHandling::Denied,
-            // `acceptEdits` auto-approves edits and mkdir/touch/rm/rmdir/mv/cp/sed
-            // inside the working directory.
-            workspace_changes: WorkspaceChanges::AutoApproved,
+            escalations: EscalationHandling::RoutedToUser,
+            workspace_changes: WorkspaceChanges::RoutedToUser,
             execution_modes: vec![ExecutionMode::ResumableInvocations],
-            verification: Verification::Documented,
+            verification: Verification::Live,
         }
     }
 
@@ -108,7 +69,7 @@ impl ClaudeCodeAdapter {
         Self {
             descriptor: AgentDescriptor {
                 id: AgentId::new(CLAUDE_ID),
-                display_name: "Claude Code (experimental)".into(),
+                display_name: "Claude Code".into(),
                 kind: AgentKind::ClaudeCode,
                 simulated: false,
                 capabilities: Self::capabilities(),
@@ -119,6 +80,33 @@ impl ClaudeCodeAdapter {
 
     pub fn executable() -> Option<PathBuf> {
         discovery::find_on_path("claude")
+    }
+
+    /// The plan's current usage, from Claude Code's own `/usage` command. It
+    /// runs locally: no model call, no tokens, no cost (see `usage`).
+    pub async fn read_usage(&self) -> Result<Vec<continuum_core::UsageWindowReading>, String> {
+        let exe = Self::executable().ok_or("Claude Code is not installed")?;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let mut command = Command::new(&exe);
+        command
+            .args(usage::USAGE_ARGS)
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        prepare_agent_command(&mut command, &exe);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+            .await
+            .map_err(|_| "`claude /usage` did not answer".to_owned())?
+            .map_err(|e| e.to_string())?;
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|_| "`claude /usage` did not return JSON")?;
+        let text = json
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Ok(usage::parse_usage_text(text, self.clock.now_ms()))
     }
 }
 
@@ -138,7 +126,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     async fn quota_snapshot(&self) -> Vec<QuotaSignal> {
-        Vec::new()
+        match self.read_usage().await {
+            Ok(readings) => readings
+                .into_iter()
+                .filter(|r| r.window == "five_hour" || r.window == "weekly")
+                .map(|reading| QuotaSignal::Reading { reading })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Runs the documented `claude auth status` (no model call, no usage)
@@ -165,13 +160,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     async fn start(&self, request: ExecutionRequest) -> Result<AgentRun, AdapterError> {
-        // Second line of defence: even if a project's requirements were
-        // relaxed, subscription-backed execution stays blocked until the
-        // integration is confirmed as permitted.
-        if let IntegrationStatus::Unconfirmed { reason }
-        | IntegrationStatus::Prohibited { reason } = &self.descriptor.capabilities.integration
-        {
-            return Err(AdapterError::Unavailable(reason.clone()));
+        let assurance = self.assurance(request.writer.workspace_root()).await;
+        let eligibility = continuum_core::capability::evaluate(
+            &self.descriptor.capabilities,
+            &assurance,
+            &continuum_core::capability::SecurityRequirements::default(),
+        );
+        if !eligibility.is_eligible() {
+            return Err(AdapterError::Unavailable(eligibility.blockers.join("; ")));
         }
         let exe = Self::executable()
             .ok_or_else(|| AdapterError::Unavailable("Claude Code is not installed".into()))?;
@@ -259,19 +255,23 @@ async fn run(
         };
 
         let mut command = Command::new(&exe);
-        command.arg("-p").arg(&prompt).args([
+        command.arg("-p").args([
             "--output-format",
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "acceptEdits",
+            "default",
+            "--input-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
         ]);
         if let Some(id) = &session_id {
             command.args(["--resume", id]);
         }
         command
             .current_dir(&root)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         prepare_agent_command(&mut command, &exe);
@@ -290,20 +290,26 @@ async fn run(
             }
         };
         send(&events, process_started_event(&process, "claude -p")).await;
-        let end = match process.child_mut().stdout.take() {
-            Some(stdout) => {
-                invocation(
+        let stdout = process.child_mut().stdout.take();
+        let stdin = process.child_mut().stdin.take();
+        let end = match (stdout, stdin) {
+            (Some(stdout), Some(stdin)) => {
+                protocol::invocation(
                     stdout,
+                    stdin,
                     &mut process,
                     &events,
                     &mut control,
                     &clock,
                     &mut session_id,
                     &mut stop_after,
+                    &prompt,
+                    &root,
+                    &format!("{}-{index}", request.task_id),
                 )
                 .await
             }
-            None => InvocationEnd::Failed("claude stdout unavailable".into()),
+            _ => InvocationEnd::Failed("Claude's communication pipes are unavailable".into()),
         };
 
         // Every invocation is fully shut down and verified before anything
@@ -399,133 +405,24 @@ async fn run(
     ExecutionSafety::Safe
 }
 
-/// Reads one `claude -p` invocation's stream until it ends.
-async fn invocation(
-    stdout: tokio::process::ChildStdout,
-    process: &mut SupervisedProcess,
-    events: &mpsc::Sender<AgentEvent>,
-    control: &mut mpsc::Receiver<ControlSignal>,
-    clock: &Arc<dyn Clock>,
-    session_id: &mut Option<String>,
-    stop_after: &mut bool,
-) -> InvocationEnd {
-    let mut lines = BufReader::new(stdout).lines();
-    let mut warned = false;
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let _ = process.refresh();
-            }
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else {
-                    return InvocationEnd::Failed("claude exited without a result".into());
-                };
-                for item in stream::parse_line(&line) {
-                    match item {
-                        StreamItem::Session(id) => *session_id = Some(id),
-                        StreamItem::Event(event) => send(events, event).await,
-                        StreamItem::LimitWarning { window } => {
-                            if !warned {
-                                warned = true;
-                                let signal = QuotaSignal::Warning {
-                                    window: window.unwrap_or_else(|| "claude".into()),
-                                    resets_at: None,
-                                    source: TelemetrySource::Provider,
-                                    observed_at: clock.now_ms(),
-                                };
-                                send(events, AgentEvent::Quota { signal }).await;
-                            }
-                        }
-                        StreamItem::LimitReached { resets_at } => {
-                            return InvocationEnd::LimitReached { resets_at };
-                        }
-                        StreamItem::Result { limit: true, .. } => {
-                            return InvocationEnd::LimitReached { resets_at: None };
-                        }
-                        StreamItem::Result { ok: true, text, .. } => {
-                            if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-                                send(events, AgentEvent::Message { text }).await;
-                            }
-                            return InvocationEnd::Success;
-                        }
-                        StreamItem::Result { ok: false, text, .. } => {
-                            return InvocationEnd::Failed(
-                                text.unwrap_or_else(|| "claude reported an error".into()),
-                            );
-                        }
-                    }
-                }
-            }
-            signal = control.recv() => match signal {
-                Some(ControlSignal::RequestGracefulStop) => *stop_after = true,
-                // The supervisor's shutdown starts with SIGINT, which lets
-                // Claude Code stop cleanly before escalating.
-                Some(ControlSignal::Cancel) => return InvocationEnd::Cancelled,
-                Some(_) => {}
-                None => return InvocationEnd::OrchestratorGone,
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use continuum_core::capability::{evaluate, SecurityRequirements};
-    use continuum_core::{ContextPackage, SystemClock, TaskId};
-    use continuum_workspace::Workspace;
 
     #[test]
-    fn claude_is_blocked_by_the_capability_matrix_even_with_a_verified_subscription() {
+    fn signed_in_subscription_is_eligible_but_api_billing_is_not() {
         let caps = ClaudeCodeAdapter::capabilities();
-        let verified = auth::assurance_from_auth_status(
-            &serde_json::json!({ "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty" }),
-            true,
-        );
-        let e = evaluate(&caps, &verified, &SecurityRequirements::default());
-        assert!(!e.is_eligible());
-        assert!(e
-            .blockers
-            .iter()
-            .any(|b| b.contains("not confirmed as permitted")));
-    }
-
-    #[tokio::test]
-    async fn claude_refuses_to_start_while_the_integration_is_unconfirmed() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let ws = Workspace::open(dir.path()).expect("ws");
-        let lease = ws.acquire(&AgentId::new(CLAUDE_ID)).expect("lease");
-        let task_id = TaskId::new("t");
-        let request = ExecutionRequest {
-            task_id: task_id.clone(),
-            context: ContextPackage {
-                task_id,
-                objective: "x".into(),
-                acceptance_criteria: vec![],
-                constraints: vec![],
-                completed_subtasks: vec![],
-                pending_subtasks: vec![],
-                interrupted_subtask: None,
-                decisions: vec![],
-                modified_files: vec![],
-                known_errors: vec![],
-                unresolved_problems: vec![],
-                permission_grants: vec![],
-                previous_agent: None,
-                recommended_next_action: String::new(),
-                project_memory: vec![],
-                operations: vec![],
-            },
-            pending_subtasks: vec![],
-            writer: ws.writer(lease),
-        };
-        let adapter = ClaudeCodeAdapter::new(Arc::new(SystemClock));
-        match adapter.start(request).await {
-            Err(AdapterError::Unavailable(reason)) => {
-                assert!(reason.contains("Anthropic"), "{reason}")
-            }
-            other => panic!("expected refusal, got {:?}", other.map(|_| ())),
+        for (method, eligible) in [("claude.ai", true), ("api_key", false), ("none", false)] {
+            let assurance = auth::assurance_from_auth_status(
+                &serde_json::json!({"loggedIn": true, "authMethod": method, "apiProvider": "firstParty"}),
+                true,
+            );
+            assert_eq!(
+                evaluate(&caps, &assurance, &SecurityRequirements::default()).is_eligible(),
+                eligible
+            );
         }
+        assert_eq!(caps.escalations, EscalationHandling::RoutedToUser);
     }
 }

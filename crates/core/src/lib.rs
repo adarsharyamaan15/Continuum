@@ -9,12 +9,15 @@ pub mod capability;
 pub mod clock;
 pub mod context;
 pub mod event;
+pub mod grant;
 pub mod ids;
 pub mod operation;
 pub mod permission;
 pub mod quota;
 pub mod redact;
+pub mod role;
 pub mod task;
+pub mod team;
 
 pub use clock::{Clock, ManualClock, Millis, SystemClock};
 pub use context::{ContextPackage, MemoryNote};

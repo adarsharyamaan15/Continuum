@@ -1,0 +1,169 @@
+# Command center: full-screen layout, asset slots and animation
+
+With no code project open, Continuum is one full-window scene: a desk at dusk under a synthwave sky. A large **main display** in the middle shows the conversation, **agent screens** stand on both sides of it, a **console** on the desk takes requests, and props on the desk open **drawers** for projects and access. There are no separate panels: the title bar is hidden (the window buttons float over the sky), and the top bar (HUD) is the window's drag handle. Code projects keep their own layout and have a "◀ COMMAND CENTER" link back.
+
+An agent **seat** is Codex (on the user's ChatGPT plan) or Claude Code (on their Claude plan) plus an optional **role**. Several seats can use the same agent and run tasks at the same time. Adding a seat adds a screen.
+
+Code: `apps/desktop/src/desk.tsx` (the stage), `apps/desktop/src/command-center.tsx` (screens, layers, seat editor, role library), `apps/desktop/src/scene-manifest.ts` (zones and asset slots), "stage" and "command center" sections of `apps/desktop/src/styles.css`. Roles: `crates/core/src/role.rs`; seats and custom roles: `crates/storage/src/roles.rs`.
+
+## The stage and its zones
+
+Everything sits on one **16:9 stage**, scaled to fit the window; the sky continues around it when the window has another shape. Positions are percentages of the stage (`ZONES` in `scene-manifest.ts`) and text scales with the stage width, so the art and the interface always line up. Pixel values are for the 3840×2160 art canvas.
+
+| Zone | % [left, top, width, height] | Pixels on 3840×2160 | What the app draws there |
+|---|---|---|---|
+| HUD | 0, 0, 100, 6.5 | 0, 0, 3840×140 | Brand, PROJECTS / ROLES / ACCESS buttons, usage meters, agent status lights. Left 84 px kept clear for the window buttons. |
+| Seats, left | 9.5, 30, 20.5, 33 | 365, 648, 787×713 | Agent monitors standing side by side on the desk, first seat nearest the main display, "ADD AGENT" at the outer end |
+| Main display | 31, 12.5, 38, 49.5 | 1190, 270, 1459×1069 | The conversation: welcome text, task cards, results, errors |
+| Seats, right | 70, 30, 20.5, 33 | 2688, 648, 787×713 | More agent monitors side by side |
+| Console | 33.5, 69, 33, 27 | 1286, 1490, 1267×583 | "▶ ASK <screen> · <role>", the request box, FILES, FOLDER, START |
+| Shelf (prop) | 0, 58, 9, 32 | 0, 1253, 346×691 | Invisible button: opens the Projects drawer |
+| Cabinet (prop) | 91, 58, 9, 32 | 3494, 1253, 346×691 | Invisible button: opens the Access drawer |
+| Stars | 0, 0, 100, 50 | 0, 0, 3840×1080 | Ambient twinkle (960×270 frames keep their shape) |
+| Pulses | 3, 13, 8, 8 and 88.5, 15, 8, 8 | 115, 281, 307×173 and 3398, 324, 307×173 | Ambient circuit pulses in open sky |
+| Lamp glow | 10, 54, 5, 8.9 | 384, 1166, 192×192 | Ambient loop on the lamp (currently behind the left monitors; see below) |
+| Steam | 84.5, 57.7, 2, 5.3 | 3245, 1246, 77×114 | Ambient loop rising from the mug's rim |
+| Drawer, left | 0, 6.5, 30, 93.5 | 0, 140, 1152×2020 | Projects: new code project, import a chat, connected agents, project list, agent status |
+| Drawer, right | 70, 6.5, 30, 93.5 | 2688, 140, 1152×2020 | Access: shared files and folders, their read / share / change switches, revoke, allowed apps |
+
+### How monitors are added
+
+Monitors stand side by side in one row on the desk, like a real multi-monitor setup: odd seats to the left of the main display (growing outward), even seats to the right, and the "ADD AGENT" slot at the outer end of the emptier side. Both sides always share the same column and row count, taken from the fuller side, so every monitor is the same size:
+
+| Screens on the fuller side (including ADD AGENT) | Layout per side | Monitor width |
+|---|---|---|
+| 1 | one monitor | 10.5% of the stage |
+| 2–3 | one row | up to 10.5%, shrinking to fit |
+| 4–6 | two rows (a second bank behind) | about 9.7% to 6% |
+| 7 (12 seats, no add slot) | two rows | about 4.5% |
+
+Every screen keeps the sprites' 16:10 shape: adding monitors makes them smaller, never stretched. Small monitors hide the agent tag; two-row banks also hide the ticker. Frames and skins get real border space, so content never overlaps a bezel, and nameplates are clipped to their own monitor's width.
+
+The desk's top edge is at 66% (y = 1426); monitor rows end at 63% (y = 1361), so their stands sit on the desk's back edge. The art must not draw monitors, screens, keyboards or the console: the app draws those from separate skins so they can multiply and move.
+
+## Layers, back to front
+
+1. `stage/backdrop.webp`: the sky, opaque. Also stretched to cover any space around the stage.
+2. `stage/clouds.webp`: a tileable cloud band, drifting left over 140 s.
+3. `stage/skyline.webp`: mountains and city silhouette.
+4. `stage/circuits.webp`: neon wires; dims and brightens over 6 s.
+5. `ambient/stars.webp`, `ambient/circuit-pulse.webp`: sparse twinkles and small pulses travelling along wires.
+6. `stage/desk.webp`: desk surface and props, with the shelf and cabinet exactly in their zones.
+7. `ambient/lamp.webp`, `ambient/steam.webp`.
+8. The interface: HUD, screens, main display, console, drawers (drawn by the app, skinned by `ui/*`).
+
+## Screens
+
+Each screen shows the seat name and agent (GPT or CLAUDE), a display that animates its state, and a one-line ticker of its latest action. Under it: a status light, `ROLE · STATE` (with `×N` when several tasks run on it) and ⚙ to change it. Click a screen to send the console's request to it; it glows in its agent's colour (Codex `#5aa9e6`, Claude `#e0895a`) and shows **P1 ▶**.
+
+| State | When | Animation |
+|---|---|---|
+| idle | no task, or the last one was stopped | `agents/<agent>-idle.webp` screensaver |
+| working | a task is queued or running | `activity/<category>.webp` for the seat's role (below) |
+| waiting | its agent isn't available; the task is kept | `status/waiting.webp`, slow blink |
+| done | the last task finished | `status/done.webp`, once, holds the last frame |
+| failed | failed or interrupted | `status/failed.webp`, a short glitch, twice |
+| offline | agent not installed or not signed in | static "SIGN IN" / "OFFLINE" |
+
+| Category | Roles | Working animation |
+|---|---|---|
+| build | Frontend, Backend, Full-stack, Mobile, Refactoring | code lines typing in, caret, glowing bracket |
+| operate | DevOps, SRE, Performance, File organizer | server rack LEDs and a gauge |
+| review | Code reviewer, QA, Security, Error corrector, Accessibility, Fact checker | magnifier sweeping a list, ticks and crosses |
+| research | Researcher, Competitive analyst | radar sweep with dots |
+| plan | Product planner, Project coordinator, Prompt engineer, API designer | cards sliding across a board |
+| write | Technical writer, Summarizer, Copy editor, Translator, UX writer | pen writing lines |
+| data | Data analyst, Spreadsheet builder, Database engineer | bars rising and settling |
+| design | UI designer | swatches and a drawing cursor |
+| general | no role | dots hopping over a progress bar |
+
+## Interface skins
+
+Skins are 9-slice PNGs: the border (thickness in the table) stays sharp, the centre stretches. Each replaces the CSS look of its part when present.
+
+| Path | Size | Border | Used for |
+|---|---|---|---|
+| `ui/hud.png` | 600×96 | 24 | the top bar |
+| `ui/main-display.png` | 800×560 | 48 | the main display's bezel |
+| `ui/console.png` | 800×360 | 48 | the console body on the desk |
+| `ui/drawer.png` | 480×800 | 32 | drawer panels |
+| `ui/card.png` | 240×160 | 16 | task cards and list items |
+| `ui/button.png` | 96×48 | 12 | normal buttons |
+| `ui/button-primary.png` | 96×48 | 12 | START and other main actions |
+| `ui/input.png` | 240×96 | 12 | the request box |
+| `monitor/frame.png` | 360×260 | 24 | agent screen bezels |
+
+Icons, 32×32 PNG: `icons/projects.png`, `access`, `roles`, `files`, `folder`, `start`, `close`, `add`, `agents`.
+
+Fonts (optional): `fonts/display.woff2` for headings and labels, `fonts/body.woff2` for text. Use pixel fonts you're licensed to bundle (for example fonts under the SIL Open Font License); image models can't make fonts.
+
+## Asset slots
+
+All paths are inside `apps/desktop/src/assets/command-center/`. Every slot is optional; missing ones use the CSS placeholders. Rebuild after adding files.
+
+| Path | Size |
+|---|---|
+| `stage/backdrop.webp`, `stage/skyline.webp`, `stage/circuits.webp`, `stage/desk.webp` | 3840×2160 each (transparent except the backdrop) |
+| `stage/clouds.webp` | 3840×640, transparent, tileable left-right |
+| `ambient/stars.webp` | 4 frames × 960×270 |
+| `ambient/circuit-pulse.webp` | 6 frames × 320×180 |
+| `ambient/lamp.webp` | 4 frames × 160×160 |
+| `ambient/steam.webp` | 6 frames × 64×96 |
+| `ui/*.png`, `monitor/frame.png` | see Interface skins |
+| `monitor/stand.png` | 120×60 |
+| `monitor/add-slot.webp` | 160×100 |
+| `agents/codex.webp`, `agents/claude.webp` | 96×96 |
+| `agents/codex-idle.webp`, `agents/claude-idle.webp` | 8 frames × 160×100 |
+| `activity/{build,operate,review,research,plan,write,data,design,general}.webp` | 8 frames × 160×100 |
+| `status/waiting.webp` | 2 frames × 160×100 |
+| `status/done.webp`, `status/failed.webp` | 6 frames × 160×100 |
+| `icons/*.png` | 32×32 |
+| `fonts/display.woff2`, `fonts/body.woff2` | optional |
+
+Sprite sheets are one horizontal strip of equal-width frames, left to right, no padding. The app slides the strip with a transform in `steps(frames)`.
+
+The prompt for generating all of this is in [ASSET_PROMPT.md](ASSET_PROMPT.md).
+
+## Performance budget
+
+- Only `transform` and `opacity` animate. No canvas, video, WebGL or JavaScript animation loops.
+- At most 12 screens. Everything pauses while the window is hidden; all motion stops with macOS "Reduce motion".
+- Sprite sheets at most 120 KB each; full-canvas layers at most 600 KB each; the whole set under 5 MB.
+
+## Roles and safety
+
+A role is text given to the agent before each task's request. Roles and skills change how an agent works, never what it can reach: file access is only what the user shared, enforced natively for both agents ([ADR 0008](../adr/0008-general-desktop-access.md)).
+
+## Team runs
+
+The console's **TEAM** switch sends one request to the whole team. The selected screen coordinates: its agent writes a plan (`continuum-plan.json`) giving each step to a screen, with the steps it waits for. Continuum checks the plan (`crates/core/src/team.rs`: known screens only, unique step names, no waiting in a circle, at most 8 steps), then:
+
+- starts every step that waits for nothing, at the same time, each on its own screen;
+- starts a waiting step as soon as everything it needs has completed, and gives it the team's request, the whole plan, and each prerequisite's summary, notes (`continuum-notes.md`) and output files (it can read those folders);
+- skips steps whose prerequisite failed, with the reason;
+- saves only the final step's files for the user, and applies file moves once every step is done, so no step loses a file another is reading;
+- after a restart, keeps finished steps; **RESUME** re-runs only the unfinished ones; **STOP TEAM** stops all of them.
+
+On screens: a queued step shows "QUEUED" (`status/blocked.webp`), and a step working from teammates' results shows the `status/receiving.webp` corner overlay. The main display shows each run as a team board (`ui/team-board.png`) with every step's owner, status and prerequisites. Live check (2026-12-12): a Codex coordinator planned three steps; Codex and Claude ran their steps in parallel and a Codex step combined both outputs, in 60 seconds (`live_team_runs_independent_steps_together_and_passes_results_on`).
+
+## Projects in the command center
+
+Opening a code project keeps the command center: the top bar shows the project (✕ closes it), the main display shows its conversation, approvals and recovery cards, the console sends requests to the project through the selected screen's agent (with its role as the task's first constraint), and **TOOLS** opens memory, handoff and sync in the right drawer.
+
+## Usage
+
+The top bar shows the remaining 5-hour and weekly usage for both plans. Codex reports it through its app server; Claude's comes from Claude Code's own `/usage` command, which runs locally with no model call, tokens or cost (verified on Claude Code 2.1.341).
+
+## Not built yet
+
+- Team runs inside code projects (team mode is for shared files and folders; project requests go to one screen at a time).
+- Agents talking back and forth mid-step: results pass forward along the plan, not as a live chat.
+- Per-seat usage (Codex reports account-wide usage; Claude Code reports nothing until a limit is hit).
+
+## Art follow-up for the side-by-side layout
+
+The current `stage/desk.webp` (generated for the earlier layout) draws the desk lamp at 384, 1166, which the left monitor row now covers. Prompt for a corrected desk layer:
+
+> Redraw only `stage/desk.webp` (3840×2160, transparent above y = 1426) in exactly the same style, palette and pixel scale as the current version. Keep the bookshelf at 0, 1253, 346×691, the filing cabinet at 3494, 1253, 346×691, and the mug at about 3245, 1361. Move the desk lamp so that it stands on the desk surface between the bookshelf and the console, entirely inside 560, 1370, 200×190, with nothing taller than y = 1370 there; the agent monitors occupy 365–1152 and 2688–3475 horizontally down to y = 1361. Keep the middle of the desk (x 1190–2650) plain wood.
+
+After replacing the file, set `ZONES.lamp` in `scene-manifest.ts` to `[14.6, 63.4, 5.2, 8.8]` so the glow sits on the new lamp.
