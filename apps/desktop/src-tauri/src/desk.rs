@@ -17,6 +17,8 @@ use continuum_agents::codex::CodexAdapter;
 use continuum_agents::{discovery, AgentAdapter, Availability};
 use continuum_core::capability::{evaluate, AuthMethod, SecurityRequirements};
 use continuum_core::grant::{Access, AppGrant, Grant, GrantKind, Need};
+use continuum_core::role::Role;
+use continuum_core::router::{self, Candidate, PlannedStep, Route};
 use continuum_storage::{
     DeskAction, DeskTask, NewStep, Seat, Store, TeamRun, TERMINAL_DESK_STATES,
 };
@@ -28,6 +30,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 /// Tells the window a desk task changed (a no-op in tests).
@@ -51,6 +54,16 @@ const PLAN_FILE: &str = "continuum-plan.json";
 const NOTES_FILE: &str = "continuum-notes.md";
 /// `plan_key` of a team run's planning step.
 const PLAN_KEY: &str = "plan";
+/// An agent asks the orchestrator to pass part of a request to another
+/// screen by writing this file; the user is asked before anything moves.
+const HANDOFF_FILE: &str = "continuum-handoff.json";
+/// A handoff chain longer than this is not offered again (no ping-pong).
+const MAX_HANDOFF_DEPTH: usize = 3;
+/// How often one step may be moved to another agent after a usage limit.
+const MAX_REROUTES: usize = 2;
+/// A usage window this full counts as used up: new work goes elsewhere
+/// rather than provoking the provider's limit.
+const USAGE_CEILING: f64 = 98.0;
 const MAX_HANDOFF_CHARS: usize = 4_000;
 const MAX_FILES_PER_GRANT: usize = 500;
 const HARD_LINK_SCAN_LIMIT: usize = 20_000;
@@ -76,6 +89,60 @@ pub struct DeskManager {
     /// Serializes team scheduling, so two steps finishing at once can't
     /// start the same next step twice.
     team_lock: Mutex<()>,
+    /// What the orchestrator last learned about each agent: why it can't
+    /// take work (if it can't), and until when that answer stands.
+    health: Mutex<HashMap<String, Health>>,
+}
+
+#[derive(Clone)]
+struct Health {
+    reason: Option<String>,
+    until: Instant,
+}
+
+/// What `run` asks of `start` once it returns.
+enum Next {
+    Done,
+    /// The orchestrator moved the task to another screen: start it again.
+    Restart,
+}
+
+/// The screens, their roles and whether their agents can take work: what
+/// the orchestrator decides from.
+struct Roster {
+    seats: Vec<Seat>,
+    roles: Vec<Option<Role>>,
+    why: Vec<Option<String>>,
+}
+
+impl Roster {
+    fn candidates(&self) -> Vec<Candidate<'_>> {
+        self.seats
+            .iter()
+            .zip(&self.roles)
+            .zip(&self.why)
+            .map(|((s, r), w)| Candidate {
+                seat_id: &s.id,
+                label: &s.label,
+                agent: &s.agent,
+                role: r.as_ref(),
+                unavailable: w.as_deref(),
+            })
+            .collect()
+    }
+
+    fn seat(&self, id: &str) -> Option<&Seat> {
+        self.seats.iter().find(|s| s.id == id)
+    }
+
+    /// "Codex 2 · Researcher".
+    fn title(&self, id: &str) -> String {
+        self.candidates()
+            .iter()
+            .find(|c| c.seat_id == id)
+            .map(Candidate::title)
+            .unwrap_or_else(|| "a removed screen".into())
+    }
 }
 
 impl DeskManager {
@@ -97,6 +164,7 @@ impl DeskManager {
             claude,
             running: Mutex::new(HashMap::new()),
             team_lock: Mutex::new(()),
+            health: Mutex::new(HashMap::new()),
         }
     }
 
@@ -180,6 +248,452 @@ impl DeskManager {
         }
     }
 
+    /// Why `agent` can't take work right now (not installed, an unverified
+    /// version, not signed in, or a usage window used up), or `None`.
+    /// Checked at most once a minute per agent; a usage-limit failure keeps
+    /// the agent marked for longer.
+    async fn unavailable(&self, agent: &str) -> Option<String> {
+        let cached = self.health.lock().ok().and_then(|m| m.get(agent).cloned());
+        if let Some(h) = cached {
+            if Instant::now() < h.until {
+                return h.reason;
+            }
+        }
+        let reason = match self.blocker(agent).await {
+            Some(r) => Some(r),
+            None => self.usage_block(agent).await,
+        };
+        self.set_health(agent, reason.clone(), Duration::from_secs(60));
+        reason
+    }
+
+    fn set_health(&self, agent: &str, reason: Option<String>, ttl: Duration) {
+        if let Ok(mut m) = self.health.lock() {
+            m.insert(
+                agent.to_owned(),
+                Health {
+                    reason,
+                    until: Instant::now() + ttl,
+                },
+            );
+        }
+    }
+
+    /// The last answer `unavailable` gave, without checking again (for
+    /// decisions that can't wait on a subprocess).
+    fn known_unavailable(&self, agent: &str) -> Option<String> {
+        self.health
+            .lock()
+            .ok()
+            .and_then(|m| m.get(agent).and_then(|h| h.reason.clone()))
+    }
+
+    /// A usage window at or past the ceiling, from each CLI's own usage
+    /// report (Claude Code's `/usage` makes no model call).
+    async fn usage_block(&self, agent: &str) -> Option<String> {
+        let readings = if agent == CLAUDE {
+            self.claude.read_usage().await
+        } else {
+            self.codex.read_usage().await
+        }
+        .ok()?;
+        readings
+            .iter()
+            .filter_map(|r| r.used_percent.map(|p| (r, p)))
+            .find(|(_, p)| *p >= USAGE_CEILING)
+            .map(|(r, p)| {
+                let window = match r.window.as_str() {
+                    "five_hour" => "5-hour",
+                    "weekly" => "weekly",
+                    w if w.starts_with("weekly_") => "weekly model",
+                    other => other,
+                };
+                format!("its {window} usage is {}% used.", p.round())
+            })
+    }
+
+    fn roster(&self, why: impl Fn(&str) -> Option<String>) -> Result<Roster, String> {
+        let seats = self.store.seats().map_err(text)?;
+        let mut roles = Vec::new();
+        let mut reasons = Vec::new();
+        for seat in &seats {
+            roles.push(match &seat.role_id {
+                Some(id) => self.store.role(id).map_err(text)?,
+                None => None,
+            });
+            reasons.push(why(&seat.agent));
+        }
+        Ok(Roster {
+            seats,
+            roles,
+            why: reasons,
+        })
+    }
+
+    /// The roster with both agents checked now (cached for a minute).
+    async fn live_roster(&self) -> Result<Roster, String> {
+        let (codex, claude) = tokio::join!(self.unavailable(CODEX), self.unavailable(CLAUDE));
+        self.roster(|a| {
+            if a == CLAUDE {
+                claude.clone()
+            } else {
+                codex.clone()
+            }
+        })
+    }
+
+    /// Checks both agents in the background, so the orchestrator already
+    /// knows about them when the first request arrives.
+    pub fn warm(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let _ = me.live_roster().await;
+        });
+    }
+
+    /// The roster for routing a new request: what's known (refreshed in the
+    /// background when it's over a minute old), or a live check the first
+    /// time. A stale answer is safe: each task checks its agent again right
+    /// before it runs, and moves or asks if the agent can't take it.
+    async fn routing_roster(self: &Arc<Self>) -> Result<Roster, String> {
+        let known = self
+            .health
+            .lock()
+            .map(|m| m.contains_key(CODEX) && m.contains_key(CLAUDE))
+            .unwrap_or(false);
+        if known {
+            self.warm();
+            return self.known_roster();
+        }
+        self.live_roster().await
+    }
+
+    /// The roster from what is already known (no subprocess).
+    fn known_roster(&self) -> Result<Roster, String> {
+        self.roster(|a| self.known_unavailable(a))
+    }
+
+    /// The orchestrator's first look at a request sent to one screen: run
+    /// it there, or ask the user about handing it to a better screen or to
+    /// the whole team.
+    pub fn route_new(self: &Arc<Self>, task_id: String) {
+        let me = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = me.route_task(&task_id).await {
+                let _ = me.store.set_desk_state(&task_id, "failed", Some(&e));
+            }
+            me.notify(&task_id);
+        });
+    }
+
+    async fn route_task(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let task = self.store.desk_task(id).map_err(text)?;
+        let roster = self.routing_roster().await?;
+        // "Claude, …" names the agent outright: no second-guessing.
+        let decision = match &task.seat_id {
+            Some(seat) if addressed_agent(&task.request).is_none() => {
+                router::route(&task.request, seat, &roster.candidates())
+            }
+            _ => Route::Proceed,
+        };
+        self.apply_route(&task, &roster, decision, "orchestrator")
+    }
+
+    fn apply_route(
+        self: &Arc<Self>,
+        task: &DeskTask,
+        roster: &Roster,
+        decision: Route,
+        origin: &str,
+    ) -> Result<(), String> {
+        let from = task.seat_id.clone().unwrap_or_default();
+        match decision {
+            Route::Proceed => {
+                self.event(
+                    &task.id,
+                    "routed",
+                    json!({ "to_seat": task.seat_id, "to_title": roster.title(&from) }),
+                );
+                if self
+                    .store
+                    .set_desk_state(&task.id, "queued", None)
+                    .map_err(text)?
+                {
+                    self.start(self.store.desk_task(&task.id).map_err(text)?);
+                }
+            }
+            Route::Seat { to, reason } => {
+                self.store
+                    .set_desk_state(&task.id, "handoff", Some(&reason))
+                    .map_err(text)?;
+                self.event(
+                    &task.id,
+                    "handoff",
+                    json!({
+                        "suggest": "seat", "origin": origin,
+                        "to_seat": to, "to_title": roster.title(&to),
+                        "from_seat": from, "from_title": roster.title(&from),
+                        "reason": reason,
+                    }),
+                );
+            }
+            Route::Team { reason } => {
+                self.store
+                    .set_desk_state(&task.id, "handoff", Some(&reason))
+                    .map_err(text)?;
+                self.event(
+                    &task.id,
+                    "handoff",
+                    json!({
+                        "suggest": "team", "origin": origin,
+                        "from_seat": from, "from_title": roster.title(&from),
+                        "reason": reason,
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The user's answer to a handoff the orchestrator or an agent
+    /// suggested: `accept` (hand it over), `keep` (run it where it is, or
+    /// for an agent's suggestion, don't hand it over) or `team`.
+    pub fn decide_handoff(self: &Arc<Self>, id: &str, choice: &str) -> Result<String, String> {
+        let task = self.store.desk_task(id).map_err(text)?;
+        if task.state != "handoff" {
+            return Err("This was already answered.".into());
+        }
+        let offer = self
+            .store
+            .desk_events(id)
+            .map_err(text)?
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == "handoff")
+            .map(|e| e.payload)
+            .ok_or("There's no handoff to answer.")?;
+        let suggest = offer["suggest"].as_str().unwrap_or("seat");
+        let from_agent = offer["origin"].as_str() == Some("agent");
+        match (choice, suggest) {
+            ("accept", "seat") => {
+                let to = offer["to_seat"].as_str().unwrap_or_default();
+                let seat = self
+                    .store
+                    .seat(to)
+                    .map_err(text)?
+                    .ok_or("That screen was removed.")?;
+                self.store
+                    .route_desk_task(id, &seat.id, &seat.agent, seat.role_id.as_deref(), "queued")
+                    .map_err(text)?;
+                self.event(
+                    id,
+                    "handoff_answered",
+                    json!({ "choice": "accept", "to_seat": seat.id }),
+                );
+                self.start(self.store.desk_task(id).map_err(text)?);
+                Ok(format!("Handed to {}.", seat.label))
+            }
+            ("accept" | "team", "team") | ("team", _) => {
+                let preferred = task.seat_id.clone().unwrap_or_default();
+                let team = self.start_team(&task.request, &preferred, &task.grant_ids)?;
+                self.store
+                    .set_desk_state(id, "handed_off", Some("Sent to the team."))
+                    .map_err(text)?;
+                self.event(
+                    id,
+                    "handoff_answered",
+                    json!({ "choice": "team", "team": team.id }),
+                );
+                Ok("Sent to the team.".into())
+            }
+            ("keep", _) if from_agent => {
+                self.store
+                    .set_desk_state(id, "cancelled", Some("Not handed over."))
+                    .map_err(text)?;
+                self.event(id, "handoff_answered", json!({ "choice": "keep" }));
+                Ok("Not handed over.".into())
+            }
+            ("keep", _) => {
+                self.store
+                    .set_desk_state(id, "queued", None)
+                    .map_err(text)?;
+                self.event(id, "handoff_answered", json!({ "choice": "keep" }));
+                self.start(self.store.desk_task(id).map_err(text)?);
+                Ok("Kept where you sent it.".into())
+            }
+            _ => Err(format!("{choice} isn't an answer to this handoff.")),
+        }
+    }
+
+    /// What the orchestrator would do with a request, from what it already
+    /// knows (no subprocess): for the console hint and code projects.
+    pub fn preview_route(&self, request: &str, seat: &str) -> Result<serde_json::Value, String> {
+        let roster = self.known_roster()?;
+        let decision = if addressed_agent(request).is_some() {
+            Route::Proceed
+        } else {
+            router::route(request, seat, &roster.candidates())
+        };
+        Ok(match decision {
+            Route::Proceed => json!({ "suggest": "none" }),
+            Route::Seat { to, reason } => json!({
+                "suggest": "seat", "to_seat": to, "to_title": roster.title(&to), "reason": reason,
+            }),
+            Route::Team { reason } => json!({ "suggest": "team", "reason": reason }),
+        })
+    }
+
+    /// A task whose agent can't run when it's due to start. Team steps move
+    /// to the best screen that can run (the orchestrator assigns team work
+    /// itself); a solo task asks the user, once.
+    async fn when_unavailable(
+        self: &Arc<Self>,
+        task: &DeskTask,
+        reason: &str,
+    ) -> Result<Next, String> {
+        let roster = self.live_roster().await?;
+        let candidates = roster.candidates();
+        let here = task.seat_id.clone().unwrap_or_default();
+        let label = roster
+            .seat(&here)
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| agent_name(&task.agent).into());
+        if task.team_id.is_some() {
+            let is_plan = task.plan_key.as_deref() == Some(PLAN_KEY);
+            let target = if is_plan {
+                router::coordinator(&candidates, &here).map(|c| c.seat_id.to_owned())
+            } else {
+                let none: Vec<String> = Vec::new();
+                router::assign(
+                    &[PlannedStep {
+                        key: task.plan_key.as_deref().unwrap_or("step"),
+                        text: task.request.clone(),
+                        seat: &here,
+                        depends_on: &none,
+                    }],
+                    &candidates,
+                )
+                .first()
+                .map(|a| a.seat.clone())
+            };
+            if let Some(to) = target.filter(|t| t != &here) {
+                if let Some(seat) = roster.seat(&to) {
+                    let role = if is_plan {
+                        Some("builtin:project-coordinator")
+                    } else {
+                        seat.role_id.as_deref()
+                    };
+                    self.store
+                        .route_desk_task(&task.id, &seat.id, &seat.agent, role, "queued")
+                        .map_err(text)?;
+                    self.event(
+                        &task.id,
+                        "rerouted",
+                        json!({
+                            "from_seat": here, "to_seat": seat.id, "to_title": roster.title(&seat.id),
+                            "reason": format!("{label} can't take work right now: {reason}"),
+                        }),
+                    );
+                    return Ok(Next::Restart);
+                }
+            }
+        } else if task.seat_id.is_some() && !self.user_kept(&task.id) {
+            let decision = router::route(&task.request, &here, &candidates);
+            if decision != Route::Proceed {
+                self.apply_route(task, &roster, decision, "orchestrator")?;
+                return Ok(Next::Done);
+            }
+        }
+        // Nobody can take it: it waits, and the user can reassign it.
+        self.store
+            .set_desk_state(&task.id, "waiting_agent", Some(reason))
+            .map_err(text)?;
+        Ok(Next::Done)
+    }
+
+    /// Whether the user already chose to keep this task where it was.
+    fn user_kept(&self, id: &str) -> bool {
+        self.store
+            .desk_events(id)
+            .map(|events| {
+                events
+                    .iter()
+                    .any(|e| e.kind == "handoff_answered" && e.payload["choice"] == "keep")
+            })
+            .unwrap_or(false)
+    }
+
+    /// After a usage limit stopped a step mid-run: the screen that should
+    /// take it over (a different agent's), if any. Team steps move at once;
+    /// a solo task gets a handoff suggestion.
+    fn after_limit(self: &Arc<Self>, done: &DeskTask) -> Option<DeskTask> {
+        let roster = self.known_roster().ok()?;
+        let candidates = roster.candidates();
+        let here = done.seat_id.clone().unwrap_or_default();
+        let label = roster
+            .seat(&here)
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| agent_name(&done.agent).into());
+        let reason = format!(
+            "{label} hit its usage limit: {}",
+            done.detail.clone().unwrap_or_default()
+        );
+        if done.team_id.is_none() {
+            if done.seat_id.is_some() {
+                let decision = router::route(&done.request, &here, &candidates);
+                if let Route::Seat { to, .. } = decision {
+                    let _ = self.store.route_desk_task(
+                        &done.id,
+                        &here,
+                        &done.agent,
+                        done.role_id.as_deref(),
+                        "handoff",
+                    );
+                    let _ =
+                        self.apply_route(done, &roster, Route::Seat { to, reason }, "orchestrator");
+                }
+            }
+            return None;
+        }
+        let rerouted = self
+            .store
+            .desk_events(&done.id)
+            .map(|e| e.iter().filter(|e| e.kind == "rerouted").count())
+            .unwrap_or(0);
+        if rerouted >= MAX_REROUTES {
+            return None;
+        }
+        let none: Vec<String> = Vec::new();
+        let assigned = router::assign(
+            &[PlannedStep {
+                key: done.plan_key.as_deref().unwrap_or("step"),
+                text: done.request.clone(),
+                seat: &here,
+                depends_on: &none,
+            }],
+            &candidates,
+        );
+        let to = assigned.first().map(|a| a.seat.clone())?;
+        let seat = roster.seat(&to)?;
+        if seat.agent == done.agent {
+            return None;
+        }
+        let role = if done.plan_key.as_deref() == Some(PLAN_KEY) {
+            Some("builtin:project-coordinator")
+        } else {
+            seat.role_id.as_deref()
+        };
+        self.store
+            .route_desk_task(&done.id, &seat.id, &seat.agent, role, "queued")
+            .ok()?;
+        self.event(
+            &done.id,
+            "rerouted",
+            json!({ "from_seat": here, "to_seat": seat.id, "to_title": roster.title(&seat.id), "reason": reason }),
+        );
+        self.store.desk_task(&done.id).ok()
+    }
+
     /// Starts a queued task in the background.
     pub fn start(self: &Arc<Self>, task: DeskTask) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -193,10 +707,43 @@ impl DeskManager {
             if let Ok(mut running) = me.running.lock() {
                 running.remove(&id);
             }
-            if let Err(e) = outcome {
-                let _ = me.store.set_desk_state(&id, "failed", Some(&e));
+            match outcome {
+                Ok(Next::Restart) => {
+                    me.notify(&id);
+                    if let Ok(t) = me.store.desk_task(&id) {
+                        me.start(t);
+                    }
+                    return;
+                }
+                Ok(Next::Done) => {}
+                Err(e) => {
+                    let _ = me.store.set_desk_state(&id, "failed", Some(&e));
+                }
             }
             me.notify(&id);
+            // A usage limit hit mid-run: the agent is marked used up for a
+            // while, and the orchestrator moves the work to one that isn't.
+            if let Ok(done) = me.store.desk_task(&id) {
+                let limited = done.state == "failed"
+                    && done
+                        .detail
+                        .as_deref()
+                        .map(router::is_limit_failure)
+                        .unwrap_or(false);
+                if limited {
+                    me.set_health(
+                        &done.agent,
+                        Some("it reported a usage limit.".into()),
+                        Duration::from_secs(15 * 60),
+                    );
+                    if let Some(next) = me.after_limit(&done) {
+                        me.notify(&id);
+                        me.start(next);
+                        return;
+                    }
+                    me.notify(&id);
+                }
+            }
             // Team steps: read the plan, or hand results to the next steps.
             if let Ok(done) = me.store.desk_task(&id) {
                 if let Some(team) = done.team_id.clone() {
@@ -210,15 +757,15 @@ impl DeskManager {
         });
     }
 
-    async fn run(&self, task: DeskTask, cancel: watch::Receiver<bool>) -> Result<(), String> {
+    async fn run(
+        self: &Arc<Self>,
+        task: DeskTask,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Next, String> {
         let id = task.id.clone();
         let agent = task.agent.clone();
-        if let Some(reason) = self.blocker(&agent).await {
-            // The task is kept; the user can give it to another agent.
-            self.store
-                .set_desk_state(&id, "waiting_agent", Some(&reason))
-                .map_err(text)?;
-            return Ok(());
+        if let Some(reason) = self.unavailable(&agent).await {
+            return self.when_unavailable(&task, &reason).await;
         }
         let exe_name = if agent == CLAUDE { "claude" } else { "codex" };
         let exe = discovery::find_on_path(exe_name).ok_or("The agent isn't installed.")?;
@@ -227,7 +774,7 @@ impl DeskManager {
             .set_desk_state(&id, "running", None)
             .map_err(text)?
         {
-            return Ok(()); // cancelled before it started
+            return Ok(Next::Done); // cancelled before it started
         }
         // Grants are re-read now: anything revoked since the request is out.
         let grants: Vec<Grant> = self
@@ -282,13 +829,26 @@ impl DeskManager {
         // A team step can read its prerequisites' outputs (Continuum's own
         // staging folders) and is told what they reported.
         let is_plan = task.plan_key.as_deref() == Some(PLAN_KEY);
-        let team_section = match &task.team_id {
+        let context = match &task.team_id {
             Some(team) if !is_plan => {
                 let (section, dirs) = self.team_context(team, &task)?;
                 readable.extend(dirs);
-                Some(section)
+                Some((section, "Your step:"))
+            }
+            // Work another screen handed over: its results come along.
+            None if !task.depends_on.is_empty() => {
+                let (section, dirs) = self.handoff_context(&task)?;
+                readable.extend(dirs);
+                Some((section, "What you're asked to do:"))
             }
             _ => None,
+        };
+        // A solo task learns which other screens exist, so the agent can ask
+        // the orchestrator to pass on work that belongs to another role.
+        let others = if task.team_id.is_none() && self.handoff_depth(&task) < MAX_HANDOFF_DEPTH {
+            self.other_screens(&task)?
+        } else {
+            None
         };
         for note in &notes {
             self.event(&id, "note", json!({ "text": note }));
@@ -307,7 +867,8 @@ impl DeskManager {
             build_prompt(
                 &task.request,
                 role_brief.as_deref(),
-                team_section.as_deref(),
+                context.as_ref().map(|(s, h)| (s.as_str(), *h)),
+                others.as_deref(),
                 &grants,
                 &extracted,
                 &modifiable,
@@ -391,7 +952,7 @@ impl DeskManager {
                 }
                 // A task cancelled at the last moment doesn't get its changes applied.
                 if self.store.desk_task(&id).map_err(text)?.state != "running" {
-                    return Ok(());
+                    return Ok(Next::Done);
                 }
                 if is_plan {
                     // The plan is read once this step has finished.
@@ -409,8 +970,153 @@ impl DeskManager {
                 self.store
                     .set_desk_state(&id, "completed", None)
                     .map_err(text)?;
+                if task.team_id.is_none() {
+                    self.take_agent_handoff(&task, &out)?;
+                }
             }
         }
+        Ok(Next::Done)
+    }
+
+    /// How many screens handed this work on before it got here.
+    fn handoff_depth(&self, task: &DeskTask) -> usize {
+        let mut depth = 0;
+        let mut next = task.depends_on.first().cloned();
+        while let Some(id) = next {
+            depth += 1;
+            if depth >= MAX_HANDOFF_DEPTH {
+                break;
+            }
+            next = self
+                .store
+                .desk_task(&id)
+                .ok()
+                .and_then(|t| t.depends_on.first().cloned());
+        }
+        depth
+    }
+
+    /// The other screens a solo task's agent may hand work to.
+    fn other_screens(&self, task: &DeskTask) -> Result<Option<String>, String> {
+        let Some(here) = &task.seat_id else {
+            return Ok(None);
+        };
+        let roster = self.known_roster()?;
+        let mut lines = Vec::new();
+        for c in roster.candidates() {
+            if c.seat_id == here || c.unavailable.is_some() {
+                continue;
+            }
+            lines.push(match c.role {
+                Some(r) => format!("- \"{}\" — {}: {}", c.label, r.name, r.summary),
+                None => format!("- \"{}\" — general", c.label),
+            });
+        }
+        Ok((!lines.is_empty()).then(|| lines.join("\n")))
+    }
+
+    /// What a screen is told about work handed to it: the earlier screen's
+    /// request, summary, notes and files (which it may read).
+    fn handoff_context(&self, task: &DeskTask) -> Result<(String, Vec<PathBuf>), String> {
+        let roster = self.known_roster()?;
+        let mut p = String::from(
+            "Continuum's orchestrator handed you this work from another agent screen, with the user's approval.\n",
+        );
+        let mut dirs = Vec::new();
+        for dep in &task.depends_on {
+            let Ok(u) = self.store.desk_task(dep) else {
+                continue;
+            };
+            let from = roster.title(u.seat_id.as_deref().unwrap_or_default());
+            p.push_str(&format!(
+                "\nThe user asked {from}:\n{}\n",
+                continuum_context::trim(&u.request, MAX_HANDOFF_CHARS)
+            ));
+            describe_upstream(&u, &format!("What {from} reported"), &mut p, &mut dirs);
+        }
+        Ok((p, dirs))
+    }
+
+    /// Reads an agent's request to pass work on (`continuum-handoff.json`)
+    /// and turns it into a suggestion the user answers on screen. Nothing
+    /// runs until they accept.
+    fn take_agent_handoff(&self, from: &DeskTask, out: &Path) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct HandoffFile {
+            to: String,
+            task: String,
+            #[serde(default)]
+            reason: String,
+        }
+        let path = out.join(HANDOFF_FILE);
+        let small = path
+            .metadata()
+            .map(|m| m.len() <= 64 * 1024)
+            .unwrap_or(false);
+        let Some(raw) = small.then(|| std::fs::read_to_string(&path).ok()).flatten() else {
+            return Ok(());
+        };
+        let Ok(asked) = serde_json::from_str::<HandoffFile>(&raw) else {
+            self.event(
+                &from.id,
+                "note",
+                json!({ "text": "The agent asked to hand work on, but its handoff note couldn't be read." }),
+            );
+            return Ok(());
+        };
+        let roster = self.known_roster()?;
+        let wanted = asked.to.trim().trim_matches('"').to_lowercase();
+        let Some(seat) = roster
+            .seats
+            .iter()
+            .find(|s| s.id == asked.to.trim() || s.label.to_lowercase() == wanted)
+        else {
+            self.event(
+                &from.id,
+                "note",
+                json!({ "text": format!("The agent asked to hand work to “{}”, but there's no such screen.", asked.to.trim()) }),
+            );
+            return Ok(());
+        };
+        let work = asked.task.trim();
+        if work.is_empty() || from.seat_id.as_deref() == Some(seat.id.as_str()) {
+            return Ok(());
+        }
+        let work = continuum_context::trim(work, 8_000);
+        let reason = continuum_context::trim(asked.reason.trim(), 300);
+        let from_title = roster.title(from.seat_id.as_deref().unwrap_or_default());
+        let to_title = roster.title(&seat.id);
+        let created = self
+            .store
+            .create_desk_task(
+                &work,
+                &seat.agent,
+                "handoff",
+                &from.grant_ids,
+                Some(&reason),
+            )
+            .map_err(text)?;
+        self.store
+            .set_desk_assignment(&created.id, Some(&seat.id), seat.role_id.as_deref())
+            .map_err(text)?;
+        self.store
+            .set_desk_depends_on(&created.id, std::slice::from_ref(&from.id))
+            .map_err(text)?;
+        self.event(
+            &created.id,
+            "handoff",
+            json!({
+                "suggest": "seat", "origin": "agent",
+                "to_seat": seat.id, "to_title": to_title,
+                "from_seat": from.seat_id, "from_title": from_title, "from_task": from.id,
+                "reason": reason,
+            }),
+        );
+        self.event(
+            &from.id,
+            "handed_on",
+            json!({ "to_seat": seat.id, "to_title": to_title, "task": work }),
+        );
         Ok(())
     }
 
@@ -447,7 +1153,7 @@ impl DeskManager {
                 self.propose_moves(id, &entry.path(), &grants, auto_moves)?;
                 continue;
             }
-            if name == NOTES_FILE || name == PLAN_FILE || !saves {
+            if name == NOTES_FILE || name == PLAN_FILE || name == HANDOFF_FILE || !saves {
                 continue;
             }
             let dest = (modifiable.len() == 1).then(|| modifiable[0].path.join(&name));
@@ -698,16 +1404,25 @@ impl DeskManager {
 
     // ------------------------------------------------------------ team runs
 
-    /// Starts a team run: the coordinator seat plans first.
+    /// Starts a team run. The orchestrator picks the coordinator (a
+    /// project coordinator if one is seated and can run, else the screen
+    /// the user picked, else any screen that can run), which plans first.
     pub fn start_team(
         self: &Arc<Self>,
         request: &str,
-        coordinator: &Seat,
+        preferred_seat: &str,
         grant_ids: &[i64],
     ) -> Result<TeamRun, String> {
+        let seats = self.store.seats().map_err(text)?;
+        let first = seats
+            .iter()
+            .find(|s| s.id == preferred_seat)
+            .or_else(|| seats.first())
+            .ok_or("Add an agent screen first.")?
+            .clone();
         let team = self
             .store
-            .create_team_run(request, Some(&coordinator.id))
+            .create_team_run(request, Some(&first.id))
             .map_err(text)?;
         let planner = self
             .store
@@ -715,18 +1430,85 @@ impl DeskManager {
                 &team.id,
                 &NewStep {
                     request,
-                    agent: &coordinator.agent,
-                    seat_id: Some(&coordinator.id),
+                    agent: &first.agent,
+                    seat_id: Some(&first.id),
                     role_id: Some("builtin:project-coordinator"),
                     grant_ids,
                     depends_on: &[],
                     plan_key: PLAN_KEY,
-                    state: "queued",
+                    state: "routing",
                 },
             )
             .map_err(text)?;
-        self.start(planner);
+        let me = Arc::clone(self);
+        let (team_id, preferred) = (team.id.clone(), preferred_seat.to_owned());
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = me.pick_coordinator(&team_id, &planner, &preferred).await {
+                let _ = me.store.set_desk_state(&planner.id, "failed", Some(&e));
+                let _ = me
+                    .store
+                    .set_team_state(&team_id, "failed", Some(&e), None, false);
+            }
+            me.notify(&planner.id);
+        });
         Ok(team)
+    }
+
+    async fn pick_coordinator(
+        self: &Arc<Self>,
+        team_id: &str,
+        planner: &DeskTask,
+        preferred: &str,
+    ) -> Result<(), String> {
+        let roster = self.routing_roster().await?;
+        let candidates = roster.candidates();
+        let Some(chosen) = router::coordinator(&candidates, preferred) else {
+            let why: Vec<String> = [CODEX, CLAUDE]
+                .iter()
+                .filter_map(|a| {
+                    self.known_unavailable(a)
+                        .map(|w| format!("{}: {w}", agent_name(a)))
+                })
+                .collect();
+            let reason = format!("No agent can take work right now. {}", why.join(" "));
+            self.store
+                .set_desk_state(&planner.id, "waiting_agent", Some(&reason))
+                .map_err(text)?;
+            self.store
+                .set_team_state(team_id, "failed", Some(&reason), None, false)
+                .map_err(text)?;
+            return Ok(());
+        };
+        let why = match chosen.role.map(|r| r.id.as_str()) {
+            Some("builtin:project-coordinator") => "its role is coordinating projects",
+            Some("builtin:product-planner") => "its role is planning",
+            _ if chosen.seat_id == preferred => "you picked it",
+            _ => "it can take work right now",
+        };
+        let (seat_id, agent, title) = (
+            chosen.seat_id.to_owned(),
+            chosen.agent.to_owned(),
+            chosen.title(),
+        );
+        self.store
+            .route_desk_task(
+                &planner.id,
+                &seat_id,
+                &agent,
+                Some("builtin:project-coordinator"),
+                "queued",
+            )
+            .map_err(text)?;
+        self.store
+            .set_team_coordinator(team_id, &seat_id)
+            .map_err(text)?;
+        self.event(
+            &planner.id,
+            "coordinator",
+            json!({ "seat": seat_id, "title": title, "reason": why }),
+        );
+        self.start(self.store.desk_task(&planner.id).map_err(text)?);
+        Ok(())
     }
 
     /// The coordinator's prompt: plan, don't do the work.
@@ -756,8 +1538,9 @@ impl DeskManager {
                 ));
             }
         }
-        p.push_str("\nTeam members (use these exact seat ids):\n");
+        p.push_str("\nTeam members (use these exact seat ids). Every member works at the same time as the others:\n");
         for seat in &seats {
+            let unavailable = self.known_unavailable(&seat.agent);
             let role = match &seat.role_id {
                 Some(r) => self
                     .store
@@ -772,11 +1555,14 @@ impl DeskManager {
                 "Codex"
             };
             p.push_str(&format!(
-                "- {} — \"{}\", {agent}{}\n",
+                "- {} — \"{}\", {agent}{}{}\n",
                 seat.id,
                 seat.label,
                 role.map(|r| format!(", role {r}"))
-                    .unwrap_or_else(|| ", general".into())
+                    .unwrap_or_else(|| ", general".into()),
+                unavailable
+                    .map(|w| format!(" — CAN'T TAKE WORK RIGHT NOW ({w}) Don't give it steps."))
+                    .unwrap_or_default()
             ));
         }
         p.push_str(&format!(
@@ -785,6 +1571,7 @@ impl DeskManager {
              Rules:\n\
              - At most {} steps. Use as few as the work needs; one step is fine for small requests.\n\
              - Give each step to the member whose role fits it best.\n\
+             - Spread steps that don't depend on each other across different members, so the team works in parallel instead of one member doing everything.\n\
              - Steps that don't need each other's results must not depend on each other, so they run at the same time.\n\
              - A step that needs another step's output lists it in depends_on; it will receive that step's summary, notes and files.\n\
              - If the work produces several pieces, end with one step that combines them into the final deliverable.\n\
@@ -841,12 +1628,48 @@ impl DeskManager {
             Err(e) => return fail(&format!("The plan was refused: {e}.")),
         };
         let final_key = continuum_core::team::final_step(&plan, &order);
+        // The orchestrator checks who does what: steps move off agents that
+        // can't run, off roles that don't fit, and onto idle screens.
+        let roster = match self.known_roster() {
+            Ok(r) => r,
+            Err(e) => return fail(&e),
+        };
+        let planned: Vec<PlannedStep> = order
+            .iter()
+            .filter_map(|k| plan.steps.iter().find(|s| &s.key == k))
+            .map(|s| PlannedStep {
+                key: &s.key,
+                text: format!("{}\n{}", s.title, s.instructions),
+                seat: &s.seat,
+                depends_on: &s.depends_on,
+            })
+            .collect();
+        let assignments = router::assign(&planned, &roster.candidates());
+        let moves: Vec<serde_json::Value> = assignments
+            .iter()
+            .filter(|a| a.moved_from.is_some())
+            .map(|a| {
+                json!({
+                    "key": a.key,
+                    "from_title": roster.title(a.moved_from.as_deref().unwrap_or_default()),
+                    "to_title": roster.title(&a.seat),
+                    "reason": a.reason,
+                })
+            })
+            .collect();
+        let screens: std::collections::HashSet<&str> =
+            assignments.iter().map(|a| a.seat.as_str()).collect();
         let mut ids: HashMap<String, String> = HashMap::new();
         for key in &order {
             let Some(step) = plan.steps.iter().find(|s| &s.key == key) else {
                 continue;
             };
-            let Some(seat) = seats.iter().find(|s| s.id == step.seat) else {
+            let seat_id = assignments
+                .iter()
+                .find(|a| &a.key == key)
+                .map(|a| a.seat.as_str())
+                .unwrap_or(step.seat.as_str());
+            let Some(seat) = seats.iter().find(|s| s.id == seat_id) else {
                 continue;
             };
             let depends: Vec<String> = step
@@ -890,6 +1713,11 @@ impl DeskManager {
             &planner.id,
             "plan",
             json!({ "steps": order.len(), "final_step": final_key }),
+        );
+        self.event(
+            &planner.id,
+            "assigned",
+            json!({ "screens": screens.len(), "moves": moves }),
         );
         self.advance_team(team_id);
     }
@@ -966,36 +1794,12 @@ impl DeskManager {
         if !upstream.is_empty() {
             p.push_str("\nResults from the steps you build on:\n");
             for u in upstream {
-                p.push_str(&format!(
-                    "\n### {} by {}\n",
+                let heading = format!(
+                    "{} by {}",
                     u.plan_key.clone().unwrap_or_default(),
                     seat_label(&u.seat_id)
-                ));
-                if let Some(result) = &u.result {
-                    p.push_str(&format!(
-                        "Summary: {}\n",
-                        continuum_context::trim(result, MAX_HANDOFF_CHARS)
-                    ));
-                }
-                if let Some(out) = &u.staging {
-                    if let Ok(real) = out.canonicalize() {
-                        let notes = std::fs::read_to_string(real.join(NOTES_FILE)).ok();
-                        if let Some(n) = notes {
-                            p.push_str(&format!(
-                                "Notes: {}\n",
-                                continuum_context::trim(&n, MAX_HANDOFF_CHARS)
-                            ));
-                        }
-                        let files = output_names(&real);
-                        if !files.is_empty() {
-                            p.push_str("Files you can read:\n");
-                            for f in files {
-                                p.push_str(&format!("- {}\n", real.join(f).display()));
-                            }
-                        }
-                        dirs.push(real);
-                    }
-                }
+                );
+                describe_upstream(u, &heading, &mut p, &mut dirs);
             }
         }
         p.push_str(&format!(
@@ -1111,8 +1915,21 @@ impl DeskManager {
                 self.store
                     .set_team_state(team_id, "planning", None, None, true)
                     .map_err(text)?;
+                // The orchestrator chooses the coordinator again: the screen
+                // that couldn't plan before may still be unable to.
                 let p = self.store.desk_task(&p.id).map_err(text)?;
-                self.start(p);
+                let preferred = p.seat_id.clone().unwrap_or_default();
+                let me = Arc::clone(self);
+                let team = team_id.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = me.pick_coordinator(&team, &p, &preferred).await {
+                        let _ = me.store.set_desk_state(&p.id, "failed", Some(&e));
+                        let _ = me
+                            .store
+                            .set_team_state(&team, "failed", Some(&e), None, false);
+                    }
+                    me.notify(&p.id);
+                });
             }
             return Ok(());
         }
@@ -1238,6 +2055,44 @@ fn plan_advance(steps: &[DeskTask]) -> Advance {
     next
 }
 
+/// Adds what an earlier task produced (summary, notes, files) to a prompt,
+/// and its staging folder to the folders the next agent may read.
+fn describe_upstream(u: &DeskTask, heading: &str, p: &mut String, dirs: &mut Vec<PathBuf>) {
+    p.push_str(&format!("\n### {heading}\n"));
+    if let Some(result) = &u.result {
+        p.push_str(&format!(
+            "Summary: {}\n",
+            continuum_context::trim(result, MAX_HANDOFF_CHARS)
+        ));
+    }
+    if let Some(out) = &u.staging {
+        if let Ok(real) = out.canonicalize() {
+            if let Ok(n) = std::fs::read_to_string(real.join(NOTES_FILE)) {
+                p.push_str(&format!(
+                    "Notes: {}\n",
+                    continuum_context::trim(&n, MAX_HANDOFF_CHARS)
+                ));
+            }
+            let files = output_names(&real);
+            if !files.is_empty() {
+                p.push_str("Files you can read:\n");
+                for f in files {
+                    p.push_str(&format!("- {}\n", real.join(f).display()));
+                }
+            }
+            dirs.push(real);
+        }
+    }
+}
+
+fn agent_name(agent: &str) -> &'static str {
+    if agent == CLAUDE {
+        "Claude"
+    } else {
+        "Codex"
+    }
+}
+
 /// Names of the plain files a step left in its staging folder.
 fn output_names(out: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(out)
@@ -1245,7 +2100,7 @@ fn output_names(out: &Path) -> Vec<String> {
             it.filter_map(Result::ok)
                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != PLAN_FILE && n != MOVES_FILE)
+                .filter(|n| n != PLAN_FILE && n != MOVES_FILE && n != HANDOFF_FILE)
                 .collect()
         })
         .unwrap_or_default();
@@ -1306,10 +2161,12 @@ async fn extract_text(grants: &[Grant], file: &Path, inputs: &Path) -> Option<Pa
     Some(dest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     request: &str,
     role_brief: Option<&str>,
-    team_section: Option<&str>,
+    context: Option<(&str, &str)>,
+    other_screens: Option<&str>,
     grants: &[Grant],
     extracted: &[(PathBuf, PathBuf)],
     modifiable: &[&Grant],
@@ -1325,9 +2182,9 @@ fn build_prompt(
         p.push_str(brief.trim());
         p.push_str("\n\n");
     }
-    if let Some(team) = team_section {
-        p.push_str(team.trim());
-        p.push_str("\n\nYour step:\n");
+    if let Some((section, heading)) = context {
+        p.push_str(section.trim());
+        p.push_str(&format!("\n\n{heading}\n"));
         p.push_str(request);
         p.push_str("\n\n");
     } else {
@@ -1349,6 +2206,12 @@ fn build_prompt(
         for (original, copy) in extracted {
             p.push_str(&format!("- {} ← {}\n", copy.display(), original.display()));
         }
+    }
+    if let Some(screens) = other_screens {
+        p.push_str(&format!(
+            "\nOther agent screens in Continuum (its orchestrator can pass work to them):\n{screens}\n\
+             If part of the request clearly belongs to one of those roles rather than yours, do your own part first, then write {HANDOFF_FILE} in the current folder as {{\"to\": \"<screen name>\", \"task\": \"<complete, self-contained instructions for the rest>\", \"reason\": \"<one line>\"}}. Continuum asks the user before handing it over, and that screen receives your summary and files. Don't write it when you did all of the work yourself.\n"
+        ));
     }
     p.push_str(&format!(
         "\nRules:\n- You can't change the user's files. Write anything you produce into the current folder ({}). Continuum shows it to the user and saves it where they allow.\n",
@@ -1650,18 +2513,40 @@ pub fn desk_submit(
         (None, Some(CLAUDE)) => CLAUDE,
         _ => CODEX,
     };
+    // Every request goes through the orchestrator first: it runs it on
+    // this screen, or asks about handing it to a better one or the team.
     let task = state
         .store
-        .create_desk_task(&request, agent, "queued", &grant_ids, None)
+        .create_desk_task(&request, agent, "routing", &grant_ids, None)
         .map_err(text)?;
     let role = seat.as_ref().and_then(|s| s.role_id.clone());
     state
         .store
         .set_desk_assignment(&task.id, seat_id.as_deref(), role.as_deref())
         .map_err(text)?;
-    let task = state.store.desk_task(&task.id).map_err(text)?;
-    state.desk.start(task.clone());
+    state.desk.route_new(task.id.clone());
     Ok(task.id)
+}
+
+/// The user's answer to a handoff on screen: `accept`, `keep` or `team`.
+#[tauri::command]
+pub fn desk_handoff(
+    state: State<'_, AppState>,
+    task_id: String,
+    choice: String,
+) -> CmdResult<String> {
+    state.desk.decide_handoff(&task_id, &choice)
+}
+
+/// Where the orchestrator would send a request (no agent is asked).
+#[tauri::command]
+pub fn desk_route_preview(
+    state: State<'_, AppState>,
+    request: String,
+    seat_id: String,
+) -> CmdResult<serde_json::Value> {
+    let request = crate::validate::text("Request", &request, 20_000, true)?;
+    state.desk.preview_route(&request, &seat_id)
 }
 
 /// Sends one request to the whole team: the chosen seat coordinates.
@@ -1672,11 +2557,6 @@ pub fn desk_team_submit(
     coordinator_seat: String,
 ) -> CmdResult<String> {
     let request = crate::validate::text("Request", &request, 20_000, true)?;
-    let seat = state
-        .store
-        .seat(&coordinator_seat)
-        .map_err(text)?
-        .ok_or("That agent screen was removed.")?;
     let grant_ids: Vec<i64> = state
         .store
         .active_grants()
@@ -1684,7 +2564,11 @@ pub fn desk_team_submit(
         .iter()
         .map(|g| g.id)
         .collect();
-    let team = state.desk.start_team(&request, &seat, &grant_ids)?;
+    // The orchestrator picks the coordinator; the screen the user had
+    // selected is only a preference.
+    let team = state
+        .desk
+        .start_team(&request, &coordinator_seat, &grant_ids)?;
     Ok(team.id)
 }
 
@@ -1879,7 +2763,7 @@ mod tests {
             codex_id = codex.id,
             claude_id = claude.id
         );
-        let team = desk.start_team(&request, &codex, &[grant.id]).unwrap();
+        let team = desk.start_team(&request, &codex.id, &[grant.id]).unwrap();
         let started = std::time::Instant::now();
         let team = loop {
             let t = store.team_run(&team.id).unwrap();
@@ -1946,6 +2830,410 @@ mod tests {
         for word in ["apple", "banana", "carrot", "spinach"] {
             assert!(index.contains(word), "index.md is missing {word}");
         }
+    }
+
+    /// A throwaway desk for live tests: its own database and data folder
+    /// in a temporary folder under the home folder, one shared folder with
+    /// coffee notes, and the given screens (replacing the default two).
+    struct LiveDesk {
+        _root: tempfile::TempDir,
+        store: Arc<Store>,
+        desk: Arc<DeskManager>,
+        grant: i64,
+    }
+
+    fn live_desk(seats: &[(&str, &str, Option<&str>)]) -> LiveDesk {
+        use continuum_core::{Clock, SystemClock};
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = tempfile::Builder::new()
+            .prefix(".continuum-live-orchestrator-")
+            .tempdir_in(&home)
+            .unwrap();
+        let shared = root.path().join("coffee");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(
+            shared.join("notes.txt"),
+            "Coffee notes:\n- Coffee beans are the seeds of a cherry-like fruit.\n- Espresso was invented in Italy around 1900.\n- Finland drinks the most coffee per person.\n",
+        )
+        .unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let store = Arc::new(Store::open(&root.path().join("db.sqlite"), clock.clone()).unwrap());
+        let grant = store
+            .add_grant(
+                &shared.canonicalize().unwrap(),
+                GrantKind::Folder,
+                Access {
+                    read: true,
+                    send: true,
+                    modify: false,
+                },
+            )
+            .unwrap();
+        for s in store.seats().unwrap() {
+            store.remove_seat(&s.id).unwrap();
+        }
+        for (label, agent, role) in seats {
+            store.add_seat(label, agent, *role).unwrap();
+        }
+        let desk = Arc::new(DeskManager::new(
+            Arc::new(|_: &str| {}),
+            store.clone(),
+            &root.path().join("data"),
+            Arc::new(CodexAdapter::new(clock.clone())),
+            Arc::new(ClaudeCodeAdapter::new(clock.clone())),
+        ));
+        LiveDesk {
+            _root: root,
+            store,
+            desk,
+            grant: grant.id,
+        }
+    }
+
+    impl LiveDesk {
+        fn seat(&self, label: &str) -> Seat {
+            self.store
+                .seats()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.label == label)
+                .unwrap()
+        }
+
+        /// Submits like the console does: a routing task on one screen.
+        fn submit(&self, request: &str, seat: &Seat) -> String {
+            let t = self
+                .store
+                .create_desk_task(request, &seat.agent, "routing", &[self.grant], None)
+                .unwrap();
+            self.store
+                .set_desk_assignment(&t.id, Some(&seat.id), seat.role_id.as_deref())
+                .unwrap();
+            self.desk.route_new(t.id.clone());
+            t.id
+        }
+
+        async fn wait_for(&self, id: &str, states: &[&str]) -> DeskTask {
+            let started = std::time::Instant::now();
+            loop {
+                let t = self.store.desk_task(id).unwrap();
+                if states.contains(&t.state.as_str()) {
+                    return t;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(600),
+                    "stuck in {}: {:?}",
+                    t.state,
+                    t.detail
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+
+        fn events(&self, id: &str) -> Vec<(String, serde_json::Value)> {
+            self.store
+                .desk_events(id)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.kind, e.payload))
+                .collect()
+        }
+    }
+
+    /// LIVE, no model call: what the orchestrator learns about each agent
+    /// (install, version, sign-in, and each CLI's own usage report).
+    /// `cargo test live_orchestrator_health -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live: asks the installed CLIs for their status and usage"]
+    async fn live_orchestrator_health_reads_both_agents() {
+        let d = live_desk(&[("Codex", CODEX, None), ("Claude", CLAUDE, None)]);
+        for agent in [CODEX, CLAUDE] {
+            let usage = d.desk.usage_block(agent).await;
+            let why = d.desk.unavailable(agent).await;
+            println!(
+                "{agent}: can take work: {} {:?} (usage: {:?})",
+                why.is_none(),
+                why,
+                usage
+            );
+            let readings = if agent == CLAUDE {
+                d.desk.claude.read_usage().await
+            } else {
+                d.desk.codex.read_usage().await
+            };
+            for r in readings.unwrap_or_default() {
+                println!("  {} {:?}% used", r.window, r.used_percent);
+            }
+        }
+        assert_eq!(d.desk.blocker(CODEX).await, None, "Codex can run");
+    }
+
+    /// LIVE (Codex only): a request sent to the wrong screen is offered to
+    /// the right one on screen; accepted, it runs there.
+    /// `cargo test live_handoff_from -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: runs Codex once"]
+    async fn live_handoff_from_a_mismatched_screen_runs_where_it_fits() {
+        let d = live_desk(&[
+            ("Codex", CODEX, Some("builtin:file-organizer")),
+            ("Codex 2", CODEX, Some("builtin:frontend-developer")),
+        ]);
+        let (organizer, front) = (d.seat("Codex"), d.seat("Codex 2"));
+        let id = d.submit(
+            "Build index.html: a small responsive web page with inline CSS that lists the three coffee facts from notes.txt.",
+            &organizer,
+        );
+        let t = d
+            .wait_for(
+                &id,
+                &["handoff", "queued", "running", "completed", "failed"],
+            )
+            .await;
+        assert_eq!(
+            t.state, "handoff",
+            "the orchestrator asks first: {:?}",
+            t.detail
+        );
+        let offer = d
+            .events(&id)
+            .into_iter()
+            .rev()
+            .find(|(k, _)| k == "handoff")
+            .unwrap()
+            .1;
+        println!("offer: {offer}");
+        assert_eq!(offer["to_seat"], front.id.as_str());
+        assert_eq!(offer["origin"], "orchestrator");
+        println!("{}", d.desk.decide_handoff(&id, "accept").unwrap());
+        let done = d
+            .wait_for(&id, &["completed", "failed", "waiting_agent", "cancelled"])
+            .await;
+        assert_eq!(done.state, "completed", "{:?}", done.detail);
+        assert_eq!(
+            done.seat_id.as_deref(),
+            Some(front.id.as_str()),
+            "ran on the frontend screen"
+        );
+        assert_eq!(done.role_id.as_deref(), Some("builtin:frontend-developer"));
+        let page = std::fs::read_to_string(done.staging.unwrap().join("index.html"))
+            .unwrap()
+            .to_lowercase();
+        assert!(
+            page.contains("espresso") && page.contains("finland"),
+            "{page}"
+        );
+    }
+
+    /// LIVE (Codex only): an agent finishes its own part and asks the
+    /// orchestrator to pass the rest to the screen whose role fits; the
+    /// user accepts and the next screen builds on its results.
+    /// `cargo test live_agent_asks -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: runs Codex twice"]
+    async fn live_agent_asks_to_hand_on_work_that_isnt_its_role() {
+        let d = live_desk(&[
+            ("Codex", CODEX, Some("builtin:researcher")),
+            ("Codex 2", CODEX, Some("builtin:frontend-developer")),
+        ]);
+        let (research, front) = (d.seat("Codex"), d.seat("Codex 2"));
+        let id = d.submit(
+            "Pull the three coffee facts out of notes.txt into facts.md. Then a one-page website, index.html with inline CSS, should present those facts.",
+            &research,
+        );
+        let mut first = d
+            .wait_for(&id, &["completed", "failed", "handoff", "waiting_agent"])
+            .await;
+        if first.state == "handoff" {
+            // Mostly website work, so the orchestrator suggests the frontend
+            // screen first; the user keeps it with the researcher.
+            println!("orchestrator first suggested: {:?}", first.detail);
+            d.desk.decide_handoff(&id, "keep").unwrap();
+            first = d
+                .wait_for(&id, &["completed", "failed", "waiting_agent"])
+                .await;
+        }
+        assert_eq!(
+            first.state,
+            "completed",
+            "{:?} {:?}",
+            first.detail,
+            d.events(&id)
+        );
+        println!("researcher said: {:?}", first.result);
+        let staged = first.staging.clone().unwrap();
+        assert!(
+            staged.join("facts.md").exists(),
+            "the researcher did its own part"
+        );
+        let asked = d
+            .store
+            .desk_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.depends_on == vec![id.clone()])
+            .expect("the researcher asked to hand the website on");
+        assert_eq!(asked.state, "handoff");
+        assert_eq!(asked.seat_id.as_deref(), Some(front.id.as_str()));
+        let offer = d
+            .events(&asked.id)
+            .into_iter()
+            .find(|(k, _)| k == "handoff")
+            .unwrap()
+            .1;
+        println!("offer: {offer}\ntask: {}", asked.request);
+        assert_eq!(offer["origin"], "agent");
+        d.desk.decide_handoff(&asked.id, "accept").unwrap();
+        let done = d
+            .wait_for(
+                &asked.id,
+                &["completed", "failed", "waiting_agent", "cancelled"],
+            )
+            .await;
+        assert_eq!(done.state, "completed", "{:?}", done.detail);
+        let page = std::fs::read_to_string(done.staging.unwrap().join("index.html"))
+            .unwrap()
+            .to_lowercase();
+        assert!(
+            page.contains("espresso") && page.contains("finland"),
+            "built from the facts: {page}"
+        );
+    }
+
+    /// LIVE (Codex only; Claude is marked unavailable so none of its plan
+    /// usage is spent): the orchestrator picks the coordinator, checks the
+    /// plan, keeps work off the agent that can't run, and the steps run in
+    /// parallel on several screens before one combines them.
+    /// `cargo test live_orchestrated_team -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[ignore = "live: runs a small Codex team"]
+    async fn live_orchestrated_team_spreads_work_and_avoids_an_unavailable_agent() {
+        let d = live_desk(&[
+            ("Codex", CODEX, Some("builtin:ui-designer")),
+            ("Claude", CLAUDE, Some("builtin:frontend-developer")),
+            ("Codex 2", CODEX, Some("builtin:researcher")),
+            ("Codex 3", CODEX, Some("builtin:project-coordinator")),
+            ("Codex 4", CODEX, Some("builtin:ux-writer")),
+            ("Codex 5", CODEX, Some("builtin:full-stack-developer")),
+        ]);
+        d.desk.set_health(
+            CLAUDE,
+            Some("kept out of this test so no Claude usage is spent.".into()),
+            Duration::from_secs(3600),
+        );
+        let claude = d.seat("Claude");
+        let picked = d.seat("Codex"); // the user had the designer selected
+        let request = format!(
+            "Make a tiny one-page coffee website as a team. One member pulls the three facts out of notes.txt; \
+             another writes a short tagline and a two-line intro; another chooses a colour palette and fonts; \
+             then one member builds index.html with inline CSS from all of that. Give the build step to seat {} \
+             (the frontend developer) if it can work.",
+            claude.id
+        );
+        let team = d.desk.start_team(&request, &picked.id, &[d.grant]).unwrap();
+        let started = std::time::Instant::now();
+        let team = loop {
+            let t = d.store.team_run(&team.id).unwrap();
+            if continuum_storage::TERMINAL_TEAM_STATES.contains(&t.state.as_str()) {
+                break t;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(900),
+                "team took too long"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        let steps = d.store.team_steps(&team.id).unwrap();
+        let label = |id: &Option<String>| {
+            d.store
+                .seats()
+                .unwrap()
+                .into_iter()
+                .find(|s| Some(&s.id) == id.as_ref())
+                .map(|s| s.label)
+                .unwrap_or_default()
+        };
+        let planner = steps
+            .iter()
+            .find(|s| s.plan_key.as_deref() == Some(PLAN_KEY))
+            .unwrap();
+        for (k, p) in d.events(&planner.id) {
+            if ["coordinator", "plan", "assigned"].contains(&k.as_str()) {
+                println!("orchestrator {k}: {p}");
+            }
+        }
+        let at = |task: &DeskTask, kind: &str| {
+            d.events(&task.id)
+                .iter()
+                .position(|(k, _)| k == kind)
+                .map(|i| d.store.desk_events(&task.id).unwrap()[i].at)
+        };
+        for st in &steps {
+            println!(
+                "{:<10} {:<8} {:<10} {:<10} started={:?} finished={:?} deps={:?}",
+                st.plan_key.clone().unwrap_or_default(),
+                label(&st.seat_id),
+                st.agent,
+                st.state,
+                at(st, "started"),
+                at(st, "finished"),
+                st.depends_on.len()
+            );
+        }
+        println!(
+            "team: {} {:?} after {:?}",
+            team.state,
+            team.detail,
+            started.elapsed()
+        );
+        assert_eq!(team.state, "completed", "{:?}", team.detail);
+        assert_eq!(
+            planner.seat_id.as_deref(),
+            Some(d.seat("Codex 3").id.as_str()),
+            "the coordinator role plans"
+        );
+        assert!(
+            steps.iter().all(|s| s.agent == CODEX),
+            "nothing ran on the unavailable agent"
+        );
+        let work: Vec<&DeskTask> = steps
+            .iter()
+            .filter(|s| s.plan_key.as_deref() != Some(PLAN_KEY))
+            .collect();
+        let screens: std::collections::HashSet<_> =
+            work.iter().map(|s| s.seat_id.clone()).collect();
+        assert!(
+            screens.len() >= 3,
+            "work spread over several screens: {screens:?}"
+        );
+        // Some steps really overlapped in time.
+        let spans: Vec<(i64, i64)> = work
+            .iter()
+            .filter_map(|s| Some((at(s, "started")?, at(s, "finished")?)))
+            .collect();
+        let overlapped = spans
+            .iter()
+            .enumerate()
+            .any(|(i, a)| spans.iter().skip(i + 1).any(|b| a.0 < b.1 && b.0 < a.1));
+        assert!(
+            overlapped,
+            "independent steps ran at the same time: {spans:?}"
+        );
+        let final_key = d.store.team_run(&team.id).unwrap().plan.unwrap()["final_step"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let last = work
+            .iter()
+            .find(|s| s.plan_key.as_deref() == Some(final_key.as_str()))
+            .unwrap();
+        let page = std::fs::read_to_string(last.staging.clone().unwrap().join("index.html"))
+            .unwrap()
+            .to_lowercase();
+        println!("index.html: {} bytes", page.len());
+        assert!(
+            page.contains("espresso") && page.contains("finland"),
+            "the page uses the researched facts"
+        );
     }
 
     #[test]
@@ -2088,6 +3376,7 @@ mod tests {
         let p = build_prompt(
             "Index these",
             Some("Your role for this task: Summarizer."),
+            None,
             None,
             &grants,
             &[],

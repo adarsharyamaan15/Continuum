@@ -134,9 +134,19 @@ The prompt for generating all of this is in [ASSET_PROMPT.md](ASSET_PROMPT.md).
 
 A role is text given to the agent before each task's request. Roles and skills change how an agent works, never what it can reach: file access is only what the user shared, enforced natively for both agents ([ADR 0008](../adr/0008-general-desktop-access.md)).
 
+## Orchestrator
+
+Every request goes through the orchestrator (`crates/core/src/router.rs`) before an agent sees it. It is local and deterministic: it matches the request against each screen's role (a curated keyword list for built-in roles; the name, summary and skill names of custom roles) and checks whether each agent can take work (installed, verified version, signed in, and no usage window at 98% or more, read from each CLI's own usage report). It never calls a model, so routing costs no plan usage.
+
+- **A request sent to one screen** is briefly shown as **ROUTING**, then runs there, unless another screen's role fits clearly better, the chosen screen's agent can't take work, or the request is several kinds of work in several parts (or asks for teamwork). Then the orchestrator's question replaces the console (**HANDOFF?** on the screen, **⇢ HERE?** and a glow on the suggested one): **HAND OFF TO …**, **KEEP ON …**, **RUN AS TEAM** or **LATER**. Nothing moves without the user's answer; the task card keeps the same buttons.
+- **While typing**, the console shows where the orchestrator would send the request ("⇄ BETTER ON CLAUDE 2 · BACKEND DEVELOPER"), without asking any agent.
+- **An agent can ask to hand work on.** A solo task's prompt lists the other screens and their roles; an agent that finishes its own part and finds the rest belongs to another role writes `continuum-handoff.json` (`to`, `task`, `reason`). The orchestrator turns it into the same on-screen question. Accepted, the next screen gets the earlier screen's request, summary, notes and files (it may read that folder). Chains stop after three handoffs.
+- **Code projects** use the same check before sending: a better-fitting screen is offered on screen first.
+- **Team runs**: the orchestrator picks the coordinator (a Project coordinator screen if one can run, then a Product planner, then the selected screen), tells it which screens can't take work, and checks its plan: a step moves when its screen's agent can't run, when its screen's role has nothing to do with it and another's clearly does (at least two matching terms), or when its screen already has a step running at the same time and an equally fitting screen is free. The team board shows the coordinator and every move with its reason. A step whose agent becomes unavailable before it starts, or that stops on a usage limit, moves to a screen that can run (at most twice per step); in team runs this is automatic, because the shared files were already allowed to go to both agents. A solo task asks instead.
+
 ## Team runs
 
-The console's **TEAM** switch sends one request to the whole team. The selected screen coordinates: its agent writes a plan (`continuum-plan.json`) giving each step to a screen, with the steps it waits for. Continuum checks the plan (`crates/core/src/team.rs`: known screens only, unique step names, no waiting in a circle, at most 8 steps), then:
+The console's **TEAM** switch sends one request to the whole team. The orchestrator picks the coordinator (see above): its agent writes a plan (`continuum-plan.json`) giving each step to a screen, with the steps it waits for. Continuum checks the plan (`crates/core/src/team.rs`: known screens only, unique step names, no waiting in a circle, at most 8 steps), then:
 
 - starts every step that waits for nothing, at the same time, each on its own screen;
 - starts a waiting step as soon as everything it needs has completed, and gives it the team's request, the whole plan, and each prerequisite's summary, notes (`continuum-notes.md`) and output files (it can read those folders);
@@ -154,10 +164,13 @@ Opening a code project keeps the command center: the top bar shows the project (
 
 The top bar shows the remaining 5-hour and weekly usage for both plans. Codex reports it through its app server; Claude's comes from Claude Code's own `/usage` command, which runs locally with no model call, tokens or cost (verified on Claude Code 2.1.341).
 
+Live checks (2026-12-13, Codex only; Claude was kept out to save its plan usage): a request sent to a File organizer was offered to the Frontend developer and ran there after the handoff was accepted; a Researcher wrote its facts, then asked on its own to hand the website to the Frontend developer, which built it from the researcher's file; a team run planned by the Project coordinator ran three steps in parallel on three screens and combined them, with nothing sent to the unavailable agent (`live_handoff_from_a_mismatched_screen_runs_where_it_fits`, `live_agent_asks_to_hand_on_work_that_isnt_its_role`, `live_orchestrated_team_spreads_work_and_avoids_an_unavailable_agent`).
+
 ## Not built yet
 
 - Team runs inside code projects (team mode is for shared files and folders; project requests go to one screen at a time).
-- Agents talking back and forth mid-step: results pass forward along the plan, not as a live chat.
+- Agents talking back and forth mid-step: results pass forward along the plan or through an accepted handoff, not as a live chat. A team step can't ask to hand work on; the coordinator's plan decides who does what.
+- The orchestrator matches words, not meaning: it can miss a fit phrased in unusual terms, and the user can always keep a request where they sent it.
 - Per-seat usage (Codex reports account-wide usage; Claude Code reports nothing until a limit is hit).
 
 ## Art follow-up for the side-by-side layout

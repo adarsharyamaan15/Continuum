@@ -171,6 +171,16 @@ impl Store {
 
     /// Puts an unfinished step back in line, on the user's request: `queued`
     /// or `blocked`. Completed steps are never re-run.
+    /// Records which screen the orchestrator chose to plan the run.
+    pub fn set_team_coordinator(&self, id: &str, seat: &str) -> Result<()> {
+        let now = self.now();
+        self.conn()?.execute(
+            "UPDATE team_runs SET coordinator_seat = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, seat, now],
+        )?;
+        Ok(())
+    }
+
     pub fn requeue_team_step(&self, id: &str, state: &str) -> Result<bool> {
         let now = self.now();
         let n = self.conn()?.execute(

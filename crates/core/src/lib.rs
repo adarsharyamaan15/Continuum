@@ -16,6 +16,7 @@ pub mod permission;
 pub mod quota;
 pub mod redact;
 pub mod role;
+pub mod router;
 pub mod task;
 pub mod team;
 

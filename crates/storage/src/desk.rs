@@ -56,8 +56,18 @@ pub struct DeskAction {
     pub outcome: Option<String>,
 }
 
-pub const TERMINAL_DESK_STATES: &[&str] =
-    &["completed", "failed", "cancelled", "interrupted", "skipped"];
+/// `handed_off`: the user sent this request on to the whole team instead.
+/// Not terminal: `routing` (the orchestrator is deciding where it goes) and
+/// `handoff` (it suggested another screen or the team, and waits for the
+/// user's answer).
+pub const TERMINAL_DESK_STATES: &[&str] = &[
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "skipped",
+    "handed_off",
+];
 
 fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<Grant> {
     let kind: String = row.get(2)?;
@@ -371,13 +381,44 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Gives a task to a screen (seat, agent and role together) and sets
+    /// its state, as the orchestrator or the user's handoff answer decides.
+    /// Refused while the task is running, and for finished tasks other than
+    /// failed ones (a step that hit a usage limit moves to another agent).
+    pub fn route_desk_task(
+        &self,
+        id: &str,
+        seat: &str,
+        agent: &str,
+        role: Option<&str>,
+        state: &str,
+    ) -> Result<bool> {
+        let now = self.now();
+        let n = self.conn()?.execute(
+            "UPDATE desk_tasks SET seat_id = ?2, agent = ?3, role_id = ?4, state = ?5, detail = NULL, updated_at = ?6
+             WHERE id = ?1 AND state IN ('routing', 'handoff', 'queued', 'waiting_agent', 'blocked', 'failed')",
+            params![id, seat, agent, role, state, now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Records the tasks whose results this one builds on (a handoff from
+    /// one screen to another).
+    pub fn set_desk_depends_on(&self, id: &str, depends_on: &[String]) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE desk_tasks SET depends_on = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(depends_on)?],
+        )?;
+        Ok(())
+    }
+
     /// Tasks left `queued` or `running` by a previous run of the app. They
     /// are marked interrupted, never re-run automatically.
     pub fn interrupt_unfinished_desk_tasks(&self) -> Result<Vec<String>> {
         let ids: Vec<String> = {
             let conn = self.conn()?;
             let mut stmt = conn.prepare(
-                "SELECT id FROM desk_tasks WHERE state IN ('queued', 'running', 'blocked')",
+                "SELECT id FROM desk_tasks WHERE state IN ('routing', 'queued', 'running', 'blocked')",
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -494,6 +535,59 @@ mod tests {
 
     fn store() -> Store {
         Store::open_in_memory(Arc::new(ManualClock::new(1_000))).unwrap()
+    }
+
+    #[test]
+    fn routing_moves_a_task_between_screens_but_never_while_it_runs() {
+        let s = store();
+        let t = s
+            .create_desk_task("build the page", "codex", "routing", &[], None)
+            .unwrap();
+        assert!(s
+            .route_desk_task(
+                &t.id,
+                "seat_b",
+                "claude-code",
+                Some("builtin:frontend-developer"),
+                "handoff"
+            )
+            .unwrap());
+        let moved = s.desk_task(&t.id).unwrap();
+        assert_eq!(
+            (
+                moved.seat_id.as_deref(),
+                moved.agent.as_str(),
+                moved.state.as_str()
+            ),
+            (Some("seat_b"), "claude-code", "handoff")
+        );
+        s.set_desk_state(&t.id, "running", None).unwrap();
+        assert!(!s
+            .route_desk_task(&t.id, "seat_c", "codex", None, "queued")
+            .unwrap());
+        s.set_desk_depends_on(&t.id, &["desk_a".to_owned()])
+            .unwrap();
+        assert_eq!(
+            s.desk_task(&t.id).unwrap().depends_on,
+            vec!["desk_a".to_owned()]
+        );
+        // Handing a request to the team ends it; it can't be restarted.
+        let u = s
+            .create_desk_task("big job", "codex", "handoff", &[], None)
+            .unwrap();
+        s.set_desk_state(&u.id, "handed_off", Some("Sent to the team."))
+            .unwrap();
+        assert!(!s.set_desk_state(&u.id, "queued", None).unwrap());
+        // A restart interrupts a task the orchestrator was still routing.
+        let r = s
+            .create_desk_task("x", "codex", "routing", &[], None)
+            .unwrap();
+        let interrupted = s.interrupt_unfinished_desk_tasks().unwrap();
+        assert!(
+            interrupted.contains(&r.id) && interrupted.contains(&t.id),
+            "routing and running both stop"
+        );
+        assert!(!interrupted.contains(&u.id));
     }
 
     #[test]

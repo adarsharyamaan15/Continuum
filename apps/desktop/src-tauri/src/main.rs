@@ -13,6 +13,11 @@ mod validate;
 use tauri::Manager;
 
 fn main() {
+    // Before anything else (and before any thread exists): an app opened
+    // from Finder doesn't get the user's shell PATH, so `codex`/`claude`
+    // and the `node` that Codex runs on wouldn't be found.
+    #[cfg(target_os = "macos")]
+    continuum_agents::discovery::adopt_login_shell_path();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -57,6 +62,8 @@ fn main() {
             desk::desk_submit,
             desk::desk_reassign,
             desk::desk_team_submit,
+            desk::desk_handoff,
+            desk::desk_route_preview,
             desk::desk_team_cancel,
             desk::desk_team_resume,
             desk::desk_cancel,

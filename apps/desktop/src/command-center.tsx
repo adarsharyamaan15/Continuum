@@ -28,7 +28,7 @@ import {
 
 export const AGENT_LABEL: Record<string, string> = { codex: "Codex", "claude-code": "Claude Code" };
 
-type ScreenState = "idle" | "working" | "waiting" | "blocked" | "done" | "failed" | "offline";
+type ScreenState = "idle" | "routing" | "handoff" | "working" | "waiting" | "blocked" | "done" | "failed" | "offline";
 
 // ------------------------------------------------------------------ sprites
 
@@ -127,6 +127,10 @@ function screenState(task: DeskTask | undefined, agent: AgentStatus | undefined)
   if (agent && agent.status !== "ready" && !task) return "offline";
   if (!task) return "idle";
   switch (task.state) {
+    case "routing":
+      return "routing";
+    case "handoff":
+      return "handoff";
     case "queued":
     case "running":
       return "working";
@@ -152,12 +156,17 @@ function tickerLine(events: DeskEvent[]): string {
     if (e.kind === "message") return String(p.text ?? "").split("\n")[0];
     if (e.kind === "refused_access") return `✕ blocked ${String(p.tool ?? "")}`;
     if (e.kind === "applied") return `✓ ${String(p.outcome ?? "")}`;
+    if (e.kind === "handoff") return `⇄ hand off to ${String(p.to_title ?? "the team")}?`;
+    if (e.kind === "rerouted") return `⇄ moved here: ${String(p.reason ?? "")}`;
+    if (e.kind === "routed") return "⇄ orchestrator: runs here";
   }
   return "";
 }
 
 const STATE_TEXT: Record<ScreenState, string> = {
   idle: "IDLE",
+  routing: "ROUTING",
+  handoff: "HANDOFF?",
   working: "WORKING",
   waiting: "WAITING",
   blocked: "QUEUED",
@@ -173,6 +182,8 @@ function Screen(props: {
   tasks: DeskTask[];
   selected: boolean;
   working?: boolean;
+  /** The orchestrator suggests handing work to this screen. */
+  target?: boolean;
   onSelect: () => void;
   onEdit: () => void;
 }) {
@@ -186,6 +197,15 @@ function Screen(props: {
     switch (state) {
       case "working":
         return <Sheet spec={ACTIVITY[category]} fallback={<Placeholder kind={category} />} />;
+      case "routing":
+        return <div className="fx fx-routing">⇄</div>;
+      case "handoff":
+        return (
+          <>
+            <Sheet spec={STATUS.waiting} fallback={null} />
+            <div className="fx-tag">HANDOFF?</div>
+          </>
+        );
       case "waiting":
         return <Sheet spec={STATUS.waiting} fallback={<div className="fx fx-waiting">WAITING</div>} />;
       case "blocked":
@@ -210,7 +230,7 @@ function Screen(props: {
     }
   })();
   return (
-    <div className={`monitor ${seat.agent} ${props.selected ? "chosen" : ""} state-${state}`}>
+    <div className={`monitor ${seat.agent} ${props.selected ? "chosen" : ""} ${props.target ? "handoff-target" : ""} state-${state}`}>
       <button
         className="monitor-face"
         onClick={props.onSelect}
@@ -230,7 +250,7 @@ function Screen(props: {
             : undefined
         }
       >
-        {props.selected && <span className="p1">P1 ▶</span>}
+        {props.target ? <span className="p1 target-tag">⇢ HERE?</span> : props.selected && <span className="p1">P1 ▶</span>}
         <div className="screen-top">
           <span className="screen-name">{seat.label.toUpperCase()}</span>
           <span className={`screen-agent ${seat.agent}`}>{seat.agent === "codex" ? "GPT" : "CLAUDE"}</span>
@@ -247,7 +267,7 @@ function Screen(props: {
       </button>
       {assetUrl(MONITOR.stand) && <img className="stand-img" src={assetUrl(MONITOR.stand)} alt="" />}
       <div className={`monitor-base ${assetUrl(MONITOR.stand) ? "has-stand" : ""}`}>
-        <span className={`led ${state === "working" ? "ok blink" : state === "failed" || state === "offline" ? "bad" : state === "waiting" || state === "blocked" ? "warn" : "ok"}`} />
+        <span className={`led ${state === "working" ? "ok blink" : state === "failed" || state === "offline" ? "bad" : state === "waiting" || state === "blocked" || state === "routing" || state === "handoff" ? "warn blink" : "ok"}`} />
         <span className="plate" title={`${role?.name ?? "General"} · ${STATE_TEXT[state]}`}>
           {role && assetUrl(ROLE_BADGES[role.category]) && (
             <img className="role-badge" src={assetUrl(ROLE_BADGES[role.category])} alt={role.name} />
@@ -300,6 +320,8 @@ export function SeatRow(props: {
   agents: AgentStatus[] | null;
   tasks: DeskTask[];
   selectedSeat: string | null;
+  /** Screens the orchestrator is suggesting work be handed to. */
+  targets?: string[];
   /** A seat working on something not tracked as a desk task (a project task). */
   working?: string | null;
   withAddSlot: boolean;
@@ -316,6 +338,7 @@ export function SeatRow(props: {
       tasks={seatTasks(props.tasks, seat)}
       selected={props.selectedSeat === seat.id}
       working={props.working === seat.id}
+      target={props.targets?.includes(seat.id)}
       onSelect={() => props.onSelect(seat.id)}
       onEdit={() => props.onEdit(seat)}
     />

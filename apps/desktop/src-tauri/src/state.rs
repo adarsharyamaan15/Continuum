@@ -159,6 +159,8 @@ impl AppState {
             codex.clone(),
             claude.clone(),
         ));
+        // The orchestrator's first decision shouldn't wait on agent checks.
+        desk.warm();
         Ok(Self {
             desk,
             app,

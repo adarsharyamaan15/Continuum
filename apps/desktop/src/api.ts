@@ -170,6 +170,9 @@ export interface DeskTask {
   request: string;
   agent: string;
   state:
+    | "routing"
+    | "handoff"
+    | "handed_off"
     | "queued"
     | "running"
     | "blocked"
@@ -210,6 +213,12 @@ export interface DeskState {
   teams: TeamRun[];
 }
 
+/** The orchestrator's view of a request sent to one screen. */
+export type RoutePreview =
+  | { suggest: "none" }
+  | { suggest: "seat"; to_seat: string; to_title: string; reason: string }
+  | { suggest: "team"; reason: string };
+
 export const desk = {
   state: () => invoke<DeskState>("desk_state"),
   grant: (path: string, read: boolean, send: boolean, modify: boolean) =>
@@ -222,6 +231,12 @@ export const desk = {
   submit: (request: string, agent: string, seatId?: string) =>
     invoke<string>("desk_submit", { request, agent, seatId: seatId ?? null }),
   reassign: (taskId: string, agent: string) => invoke<boolean>("desk_reassign", { taskId, agent }),
+  /** Answer a handoff the orchestrator or an agent suggested. */
+  handoff: (taskId: string, choice: "accept" | "keep" | "team") =>
+    invoke<string>("desk_handoff", { taskId, choice }),
+  /** Where the orchestrator would send a request (asks no agent). */
+  routePreview: (request: string, seatId: string) =>
+    invoke<RoutePreview>("desk_route_preview", { request, seatId }),
   cancel: (taskId: string) => invoke<boolean>("desk_cancel", { taskId }),
   teamSubmit: (request: string, coordinatorSeat: string) =>
     invoke<string>("desk_team_submit", { request, coordinatorSeat }),

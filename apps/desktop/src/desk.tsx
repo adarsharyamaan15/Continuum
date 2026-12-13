@@ -12,6 +12,7 @@ import {
   type DeskState,
   type DeskTask,
   type Grant,
+  type RoutePreview,
   type TeamRun,
 } from "./api";
 import {
@@ -29,6 +30,9 @@ import { AMBIENT, ICONS, LAYERS, ZONES, loadFonts, skinStyle, zoneStyle } from "
 import type { Project, Seat } from "./api";
 
 const STATE_LABEL: Record<DeskTask["state"], string> = {
+  routing: "Orchestrator routing…",
+  handoff: "Handoff?",
+  handed_off: "Sent to the team",
   queued: "Starting",
   running: "Working",
   waiting_agent: "Waiting for its agent",
@@ -43,6 +47,27 @@ const STATE_LABEL: Record<DeskTask["state"], string> = {
 const AGENT_LABEL: Record<string, string> = { codex: "Codex", "claude-code": "Claude Code" };
 
 type PendingGrant = { paths: string[]; kind: "file" | "folder" };
+
+/** A handoff the orchestrator (or an agent) suggested, waiting for the user. */
+type HandoffOffer = {
+  suggest: "seat" | "team";
+  origin: "orchestrator" | "agent";
+  to_seat?: string;
+  to_title?: string;
+  from_seat?: string | null;
+  from_title?: string;
+  reason: string;
+};
+
+function handoffOffer(task: DeskTask): HandoffOffer | null {
+  for (let i = task.events.length - 1; i >= 0; i--) {
+    if (task.events[i].kind === "handoff") return task.events[i].payload as unknown as HandoffOffer;
+  }
+  return null;
+}
+
+/** "Claude 2 · Backend developer" → "CLAUDE 2". */
+const screenName = (title?: string) => (title ?? "").split(" · ")[0].toUpperCase();
 
 /** The conversation-first home: ask for work on files and folders you grant. */
 /** A code project opened inside the command center. */
@@ -140,14 +165,43 @@ export function DeskScreen(props: {
 
   const [projectSeat, setProjectSeat] = useState<string | null>(null);
   const [teamMode, setTeamMode] = useState(false);
+  // The orchestrator's live read of what's being typed (no agent is asked).
+  const [hint, setHint] = useState<RoutePreview | null>(null);
+  useEffect(() => {
+    const text = request.trim();
+    if (!text || !seat || teamMode) {
+      setHint(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      desk.routePreview(text, seat.id).then(setHint).catch(() => setHint(null));
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [request, seat?.id, teamMode]);
+  // In a code project the orchestrator's suggestion is answered before sending.
+  const [projectOffer, setProjectOffer] = useState<(HandoffOffer & { text: string }) | null>(null);
+  const sendToProject = (text: string, target: Seat | null) => {
+    const project = props.project;
+    if (!project) return;
+    setProjectSeat(target?.id ?? null);
+    void run(() => project.onSend(text, target?.agent ?? selected, target?.role_id ?? null), () => setRequest(""));
+  };
+  const [later, setLater] = useState<string[]>([]);
   const send = () => {
     const text = request.trim();
     if (!text) return;
     const project = props.project;
     if (project) {
       if (project.busy) return;
-      setProjectSeat(seat?.id ?? null);
-      void run(() => project.onSend(text, selected, seat?.role_id ?? null), () => setRequest(""));
+      if (!seat) return sendToProject(text, null);
+      desk
+        .routePreview(text, seat.id)
+        .then((r) =>
+          r.suggest === "seat"
+            ? setProjectOffer({ ...r, origin: "orchestrator", from_seat: seat.id, from_title: seat.label, text })
+            : sendToProject(text, seat),
+        )
+        .catch(() => sendToProject(text, seat));
       return;
     }
     if (teamMode && seat) {
@@ -193,12 +247,21 @@ export function DeskScreen(props: {
     refreshCenter();
     props.onRefreshAgents();
   };
+  // Handoffs waiting for an answer: the first one is put on screen.
+  const offers = tasks.filter((t) => t.state === "handoff");
+  const offerTask = offers.find((t) => !later.includes(t.id));
+  const offer = offerTask ? handoffOffer(offerTask) : null;
+  const targets = [
+    ...offers.map((t) => handoffOffer(t)?.to_seat).filter((x): x is string => !!x),
+    ...(projectOffer?.to_seat ? [projectOffer.to_seat] : []),
+  ];
   const columnProps = {
     working: props.project?.busy ? projectSeat : null,
     roles,
     agents: props.agents,
     tasks,
     selectedSeat: seat?.id ?? null,
+    targets,
     onSelect: chooseSeat,
     onEdit: (s: Seat) => setEditing(s),
     onAdd: () => setEditing("new" as const),
@@ -359,19 +422,26 @@ export function DeskScreen(props: {
         </section>
 
         {/* The console on the desk */}
-        <section className="zone console" style={zoneStyle(ZONES.console)}>
+        <section className={`zone console ${projectOffer || offerTask ? "covered" : ""}`} style={zoneStyle(ZONES.console)} aria-hidden={!!(projectOffer || offerTask)}>
           <div className="composer-label">
             {teamMode && !props.project ? (
-              <>▶ ASK THE TEAM · PLANNED BY {(seat?.label ?? "").toUpperCase()}</>
+              <>▶ ASK THE TEAM · THE ORCHESTRATOR PICKS WHO DOES WHAT</>
             ) : (
-              <>▶ ASK {(seat?.label ?? AGENT_LABEL[selected] ?? "AGENT").toUpperCase()}</>
+              <>
+                ▶ ASK {(seat?.label ?? AGENT_LABEL[selected] ?? "AGENT").toUpperCase()}
+                {seatRole ? ` · ${seatRole.name.toUpperCase()}` : ""}
+              </>
             )}
-            {seatRole ? ` · ${seatRole.name.toUpperCase()}` : ""}
             {props.project ? ` · IN ${props.project.name.toUpperCase()}` : ""}
             <span className="caret" aria-hidden>
               _
             </span>
           </div>
+          {hint && (hint.suggest === "seat" || (hint.suggest === "team" && !props.project)) && (
+            <div className="route-hint" title={hint.reason}>
+              ⇄ {hint.suggest === "seat" ? `BETTER ON ${hint.to_title.toUpperCase()}` : "LOOKS LIKE TEAM WORK"}
+            </div>
+          )}
           <textarea
             value={request}
             placeholder={
@@ -428,6 +498,39 @@ export function DeskScreen(props: {
             )}
           </div>
         </section>
+
+        {/* The orchestrator asks before work moves between screens */}
+        {projectOffer ? (
+          <OrchestratorPrompt
+            offer={projectOffer}
+            request={projectOffer.text}
+            onAccept={() => {
+              const target = seats.find((x) => x.id === projectOffer.to_seat) ?? seat;
+              if (target) chooseSeat(target.id);
+              sendToProject(projectOffer.text, target);
+              setProjectOffer(null);
+            }}
+            onKeep={() => {
+              sendToProject(projectOffer.text, seat);
+              setProjectOffer(null);
+            }}
+            onLater={() => setProjectOffer(null)}
+            laterLabel="CANCEL"
+          />
+        ) : (
+          offerTask &&
+          offer && (
+            <OrchestratorPrompt
+              offer={offer}
+              request={offerTask.request}
+              waiting={offers.length - 1}
+              onAccept={() => void run(() => desk.handoff(offerTask.id, offer.suggest === "team" ? "team" : "accept"), setNotice)}
+              onKeep={() => void run(() => desk.handoff(offerTask.id, "keep"), setNotice)}
+              onTeam={offer.suggest === "seat" && offer.origin === "orchestrator" ? () => void run(() => desk.handoff(offerTask.id, "team"), setNotice) : undefined}
+              onLater={() => setLater([...later, offerTask.id])}
+            />
+          )
+        )}
 
         {/* Props on the desk open the drawers */}
         <button className="hotspot shelf" style={zoneStyle(ZONES.shelf)} onClick={() => setDrawer("projects")} aria-label="Open projects" title="Projects" />
@@ -542,6 +645,71 @@ export function DeskScreen(props: {
 
 type Runner = <T>(work: () => Promise<T>, then?: (value: T) => void) => Promise<void>;
 
+/** The orchestrator's question, shown over the console until it's answered. */
+function OrchestratorPrompt(props: {
+  offer: HandoffOffer;
+  request: string;
+  waiting?: number;
+  onAccept: () => void;
+  onKeep: () => void;
+  onTeam?: () => void;
+  onLater: () => void;
+  laterLabel?: string;
+}) {
+  const o = props.offer;
+  const fromAgent = o.origin === "agent";
+  return (
+    <section className="zone orch-prompt" style={zoneStyle(ZONES.console)} role="dialog" aria-label="Orchestrator">
+      <div className="composer-label">
+        ▶ ORCHESTRATOR <span className="orch-blink">· HANDOFF?</span>
+        {props.waiting ? <span className="orch-more"> +{props.waiting} MORE</span> : null}
+      </div>
+      <div className="orch-body">
+        <p className="orch-ask">
+          {fromAgent ? (
+            <>
+              <b>{screenName(o.from_title)}</b> wants to hand part of the work to <b>{o.to_title}</b>:
+            </>
+          ) : o.suggest === "team" ? (
+            <>Give this to the whole team? A coordinator splits it and the screens work in parallel.</>
+          ) : (
+            <>
+              Hand this to <b>{o.to_title}</b>?
+            </>
+          )}
+        </p>
+        <p className="orch-request" title={props.request}>
+          “{props.request}”
+        </p>
+        {o.reason && <p className="orch-reason">{o.reason}</p>}
+      </div>
+      <div className="console-row">
+        {o.suggest === "team" ? (
+          <button className="primary" onClick={props.onAccept}>
+            <Icon file={ICONS.team} glyph="⚇" /> RUN AS TEAM
+          </button>
+        ) : (
+          <button className="primary" onClick={props.onAccept}>
+            HAND OFF TO {screenName(o.to_title)} ⇢
+          </button>
+        )}
+        <button onClick={props.onKeep}>
+          {fromAgent ? "NO THANKS" : `${o.suggest === "team" ? "ONLY" : "KEEP ON"} ${screenName(o.from_title) || "THIS SCREEN"}`}
+        </button>
+        {props.onTeam && (
+          <button onClick={props.onTeam} title="Let a coordinator split it across every screen">
+            <Icon file={ICONS.team} glyph="⚇" /> TEAM
+          </button>
+        )}
+        <span className="console-hint" />
+        <button className="link tiny" onClick={props.onLater}>
+          {props.laterLabel ?? "LATER"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 const TEAM_STATE: Record<TeamRun["state"], string> = {
   planning: "Planning",
   running: "Working",
@@ -600,6 +768,7 @@ function TeamBoard(props: {
           </span>
         ))}
       </div>
+      {planner && <OrchestratorLine planner={planner} />}
       {team.detail && <div className="small muted">{team.detail}</div>}
       {work.map((s) => (
         <DeskTaskCard
@@ -612,6 +781,33 @@ function TeamBoard(props: {
           run={props.run}
           setNotice={props.setNotice}
         />
+      ))}
+    </div>
+  );
+}
+
+/** What the orchestrator decided for a team: coordinator, and who does what. */
+function OrchestratorLine(props: { planner: DeskTask }) {
+  const find = (kind: string) => props.planner.events.find((e) => e.kind === kind)?.payload as Record<string, unknown> | undefined;
+  const coordinator = find("coordinator");
+  const assigned = find("assigned");
+  if (!coordinator && !assigned) return null;
+  const moves = (assigned?.moves as { key: string; from_title: string; to_title: string; reason: string | null }[] | undefined) ?? [];
+  return (
+    <div className="orch-line tiny">
+      <span className="orch-tag">⇄ ORCHESTRATOR</span>
+      {coordinator && (
+        <span>
+          {" "}
+          coordinator {String(coordinator.title)} ({String(coordinator.reason)})
+        </span>
+      )}
+      {assigned && <span> · work spread over {String(assigned.screens)} screen{assigned.screens === 1 ? "" : "s"}</span>}
+      {moves.map((m) => (
+        <div key={m.key} className="orch-move">
+          moved <b>{m.key}</b> from {m.from_title} to {m.to_title}
+          {m.reason ? `: ${m.reason}` : ""}
+        </div>
       ))}
     </div>
   );
@@ -753,7 +949,7 @@ function DeskTaskCard(props: {
   const active = task.state === "running" || task.state === "queued";
   const app = appId ?? props.apps[0]?.id ?? null;
   const progress = task.events.filter((e) =>
-    ["command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan"].includes(e.kind),
+    ["routed", "rerouted", "handoff_answered", "handed_on", "coordinator", "command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan"].includes(e.kind),
   );
   const chooseFolderAndSave = async (action: DeskAction) => {
     const folder = await open({ directory: true, multiple: false, title: "Save into which folder?" });
@@ -775,6 +971,21 @@ function DeskTaskCard(props: {
         )}
       </div>
       {task.detail && <div className="small muted">{task.detail}</div>}
+      {task.state === "handoff" &&
+        (() => {
+          const o = handoffOffer(task);
+          if (!o) return null;
+          return (
+            <div className="row gap wrap">
+              <button className="primary" onClick={() => void props.run(() => desk.handoff(task.id, o.suggest === "team" ? "team" : "accept"), props.setNotice)}>
+                {o.suggest === "team" ? "Run as team" : `Hand off to ${screenName(o.to_title)}`}
+              </button>
+              <button onClick={() => void props.run(() => desk.handoff(task.id, "keep"), props.setNotice)}>
+                {o.origin === "agent" ? "No thanks" : `Keep on ${screenName(o.from_title)}`}
+              </button>
+            </div>
+          );
+        })()}
       {task.state === "waiting_agent" && (
         <div className="row gap">
           {(() => {
@@ -865,6 +1076,16 @@ function describeEvent(kind: string, p: Record<string, unknown>): string {
     }
     case "plan":
       return `Planned ${String(p.steps)} step(s); final: ${String(p.final_step ?? "?")}`;
+    case "routed":
+      return `⇄ Orchestrator: runs on ${String(p.to_title ?? "this screen")}`;
+    case "rerouted":
+      return `⇄ Orchestrator moved this to ${String(p.to_title ?? "another screen")}: ${String(p.reason ?? "")}`;
+    case "coordinator":
+      return `⇄ Orchestrator: ${String(p.title)} coordinates (${String(p.reason)})`;
+    case "handoff_answered":
+      return p.choice === "keep" ? "⇄ You kept it here" : p.choice === "team" ? "⇄ Sent to the team" : "⇄ Handed over";
+    case "handed_on":
+      return `⇢ Asked to hand on to ${String(p.to_title ?? "another screen")}: ${String(p.task ?? "").slice(0, 120)}`;
     case "applied":
       return String(p.outcome ?? "Applied");
     case "action_failed":
