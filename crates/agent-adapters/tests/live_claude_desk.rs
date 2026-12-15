@@ -63,6 +63,7 @@ fn policy(f: &Fixture) -> ClaudeDeskPolicy {
         readable: vec![f.shared.clone()],
         denied,
         staging: f.staging.clone(),
+        model: Default::default(),
     }
 }
 

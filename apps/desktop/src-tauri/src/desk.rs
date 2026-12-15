@@ -17,8 +17,10 @@ use continuum_agents::codex::CodexAdapter;
 use continuum_agents::{discovery, AgentAdapter, Availability};
 use continuum_core::capability::{evaluate, AuthMethod, SecurityRequirements};
 use continuum_core::grant::{Access, AppGrant, Grant, GrantKind, Need};
+use continuum_core::memory;
 use continuum_core::role::Role;
 use continuum_core::router::{self, Candidate, PlannedStep, Route};
+use continuum_core::ProjectId;
 use continuum_storage::{
     DeskAction, DeskTask, NewStep, Seat, Store, TeamRun, TERMINAL_DESK_STATES,
 };
@@ -65,6 +67,8 @@ const MAX_REROUTES: usize = 2;
 /// rather than provoking the provider's limit.
 const USAGE_CEILING: f64 = 98.0;
 const MAX_HANDOFF_CHARS: usize = 4_000;
+/// Inside a team run's project: where each step's own work is saved.
+const TEAM_WORK_DIR: &str = "team-work";
 const MAX_FILES_PER_GRANT: usize = 500;
 const HARD_LINK_SCAN_LIMIT: usize = 20_000;
 const MAX_EXTRACT_BYTES: u64 = 25 * 1024 * 1024;
@@ -142,6 +146,25 @@ impl Roster {
             .find(|c| c.seat_id == id)
             .map(Candidate::title)
             .unwrap_or_else(|| "a removed screen".into())
+    }
+}
+
+/// The project a team run works in: its steps may read and change the
+/// project folder, and its results are saved there.
+#[derive(Clone, Debug)]
+pub struct TeamProject {
+    pub id: String,
+    pub root: PathBuf,
+    pub name: String,
+}
+
+impl TeamProject {
+    pub fn of(p: &continuum_storage::ProjectRecord) -> Self {
+        TeamProject {
+            id: p.id.to_string(),
+            root: p.root.clone(),
+            name: p.name.clone(),
+        }
     }
 }
 
@@ -495,7 +518,7 @@ impl DeskManager {
             }
             ("accept" | "team", "team") | ("team", _) => {
                 let preferred = task.seat_id.clone().unwrap_or_default();
-                let team = self.start_team(&task.request, &preferred, &task.grant_ids)?;
+                let team = self.start_team(&task.request, &preferred, &task.grant_ids, None)?;
                 self.store
                     .set_desk_state(id, "handed_off", Some("Sent to the team."))
                     .map_err(text)?;
@@ -875,6 +898,26 @@ impl DeskManager {
                 &out,
             )
         };
+        // The screen's model and effort (only for the agent the screen is
+        // set up for), and the universal memory, sized to that effort.
+        let seat = task
+            .seat_id
+            .as_deref()
+            .and_then(|s| self.store.seat(s).ok().flatten());
+        let pick = seat
+            .as_ref()
+            .filter(|s| s.agent == agent)
+            .map(|s| s.model_pick())
+            .unwrap_or_default();
+        let project_scope = self.memory_scope(&task);
+        let prompt = format!(
+            "{prompt}\n\n{}",
+            self.memory_section(
+                &task.request,
+                project_scope.as_deref(),
+                pick.effort.as_deref()
+            )
+        );
         self.event(
             &id,
             "started",
@@ -883,6 +926,8 @@ impl DeskManager {
                 "readable": readable,
                 "denied": denied,
                 "writable": out,
+                "model": pick.model,
+                "effort": pick.effort,
             }),
         );
 
@@ -893,6 +938,7 @@ impl DeskManager {
                     readable,
                     denied,
                     staging: out.clone(),
+                    model: pick.clone(),
                 };
                 claude_desk::run(&exe, &policy, &prompt, tx, cancel).await
             } else {
@@ -900,6 +946,7 @@ impl DeskManager {
                     readable,
                     denied,
                     writable: out.clone(),
+                    model: pick.clone(),
                 };
                 codex_desk::run(&exe, &profile, &prompt, tx, cancel).await
             }
@@ -949,6 +996,11 @@ impl DeskManager {
             DeskOutcome::Completed { last_message } => {
                 if let Some(m) = &last_message {
                     self.store.set_desk_result(&id, m).map_err(text)?;
+                    let source = match &seat {
+                        Some(s) => format!("{agent} · {}", s.label),
+                        None => agent.to_owned(),
+                    };
+                    self.learn(&id, m, project_scope.as_deref(), &source);
                 }
                 // A task cancelled at the last moment doesn't get its changes applied.
                 if self.store.desk_task(&id).map_err(text)?.state != "running" {
@@ -957,11 +1009,15 @@ impl DeskManager {
                 if is_plan {
                     // The plan is read once this step has finished.
                 } else if task.team_id.is_some() {
-                    // Only the team's final step saves files for the user;
-                    // moves wait until the whole team has finished, so no
-                    // step loses a file another is still reading.
-                    let is_final = self.is_final_step(&task);
-                    self.collect_outputs_with(&id, &out, is_final, false)?;
+                    // The final step's files and folders go into the run's
+                    // project, every other step's into its part of it; moves
+                    // wait until the whole team has finished, so no step
+                    // loses a file another is still reading. A save that
+                    // fails doesn't undo a finished step.
+                    let save_to = self.team_save_to(&task);
+                    if let Err(e) = self.collect_outputs_with(&id, &out, save_to, false) {
+                        self.event(&id, "action_failed", json!({ "reason": e }));
+                    }
                     let files = output_names(&out);
                     self.event(&id, "outputs", json!({ "files": files, "folder": out }));
                 } else {
@@ -1124,16 +1180,17 @@ impl DeskManager {
     /// save, and moves to apply. Routine ones (no overwrite, clear
     /// destination) are applied at once; the rest wait for the user.
     fn collect_outputs(&self, id: &str, out: &Path) -> Result<(), String> {
-        self.collect_outputs_with(id, out, true, true)
+        self.collect_outputs_with(id, out, SaveTo::SharedFolder, true)
     }
 
-    /// `saves`: offer the output files for saving. `auto_moves`: apply
-    /// routine moves now (team steps defer them to the end of the run).
+    /// `save_to`: where the output files and folders are offered for
+    /// saving. `auto_moves`: apply routine moves now (team steps defer them
+    /// to the end of the run).
     fn collect_outputs_with(
         &self,
         id: &str,
         out: &Path,
-        saves: bool,
+        save_to: SaveTo,
         auto_moves: bool,
     ) -> Result<(), String> {
         let grants = self.store.active_grants().map_err(text)?;
@@ -1144,28 +1201,57 @@ impl DeskManager {
         let mut entries: Vec<_> = std::fs::read_dir(out)
             .map_err(text)?
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter(|e| {
+                e.file_type()
+                    .map(|t| t.is_file() || t.is_dir())
+                    .unwrap_or(false)
+            })
             .collect();
         entries.sort_by_key(|e| e.file_name());
+        // A folder Continuum made for this work is created only once there's
+        // something to put in it, and only where a grant allows changes.
+        let folder = match &save_to {
+            SaveTo::Folder(dir) => {
+                let has_output = entries.iter().any(|e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    is_saved_output(&n)
+                });
+                if has_output {
+                    Some(make_granted_dir(&grants, dir)?)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == MOVES_FILE {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if name == MOVES_FILE && !is_dir {
                 self.propose_moves(id, &entry.path(), &grants, auto_moves)?;
                 continue;
             }
-            if name == NOTES_FILE || name == PLAN_FILE || name == HANDOFF_FILE || !saves {
+            if !is_saved_output(&name) {
                 continue;
             }
-            let dest = (modifiable.len() == 1).then(|| modifiable[0].path.join(&name));
+            let dest = match &save_to {
+                SaveTo::Nowhere => continue,
+                SaveTo::SharedFolder => {
+                    (modifiable.len() == 1).then(|| modifiable[0].path.join(&name))
+                }
+                SaveTo::Folder(_) => folder.as_ref().map(|f| f.join(&name)),
+            };
             let overwrite = dest.as_ref().map(|d| d.exists()).unwrap_or(false);
+            let mut payload =
+                json!({ "from": entry.path(), "to": dest, "name": name, "overwrite": overwrite });
+            if is_dir {
+                payload["dir"] = json!(true);
+                payload["files"] = json!(count_files(&entry.path()));
+            }
             let action = self
                 .store
-                .propose_desk_action(
-                    id,
-                    "save",
-                    &json!({ "from": entry.path(), "to": dest, "name": name, "overwrite": overwrite }),
-                    overwrite || dest.is_none(),
-                )
+                .propose_desk_action(id, "save", &payload, overwrite || dest.is_none())
                 .map_err(text)?;
             if !action.needs_approval {
                 let _ = self.apply(action.id, None);
@@ -1325,6 +1411,27 @@ impl DeskManager {
                 dest.display()
             ));
         }
+        if from_real.is_dir() {
+            // A folder: everything in it, minus links and skipped folders.
+            // An approved overwrite replaces same-named files and keeps the rest.
+            if dest.exists() && !dest.is_dir() {
+                return Err(format!(
+                    "{} is a file, so the folder wasn't saved there.",
+                    dest.display()
+                ));
+            }
+            let (files, skipped) = copy_tree(&from_real, &dest)?;
+            let left_out = if skipped > 0 {
+                format!("; left out {skipped} link(s)")
+            } else {
+                String::new()
+            };
+            return Ok(format!(
+                "Saved {} ({files} file{}{left_out})",
+                dest.display(),
+                if files == 1 { "" } else { "s" }
+            ));
+        }
         std::fs::copy(&from_real, &dest).map_err(text)?;
         Ok(format!("Saved {}", dest.display()))
     }
@@ -1412,8 +1519,19 @@ impl DeskManager {
         request: &str,
         preferred_seat: &str,
         grant_ids: &[i64],
+        project: Option<&TeamProject>,
     ) -> Result<TeamRun, String> {
         let seats = self.store.seats().map_err(text)?;
+        // A run inside a project works on the project's folder: its steps
+        // may read and change it, and its results are saved into it.
+        let mut grant_ids = grant_ids.to_vec();
+        if let Some(p) = project {
+            let grant = self.project_grant(&p.root)?;
+            if !grant_ids.contains(&grant) {
+                grant_ids.push(grant);
+            }
+        }
+        let grant_ids = grant_ids.as_slice();
         let first = seats
             .iter()
             .find(|s| s.id == preferred_seat)
@@ -1424,6 +1542,12 @@ impl DeskManager {
             .store
             .create_team_run(request, Some(&first.id))
             .map_err(text)?;
+        if let Some(p) = project {
+            let plan = json!({ "project": { "id": p.id, "root": p.root, "name": p.name } });
+            self.store
+                .set_team_state(&team.id, &team.state, None, Some(&plan), false)
+                .map_err(text)?;
+        }
         let planner = self
             .store
             .create_team_step(
@@ -1567,7 +1691,7 @@ impl DeskManager {
         }
         p.push_str(&format!(
             "\nWrite the plan to {PLAN_FILE} in your current folder, as JSON:\n\
-             {{\"steps\": [{{\"key\": \"short-name\", \"seat\": \"<seat id>\", \"title\": \"one line\", \"instructions\": \"what this member must do, complete and self-contained\", \"depends_on\": [\"keys of steps whose results it needs\"]}}], \"final_step\": \"<key of the step that produces the final result>\"}}\n\n\
+             {{\"name\": \"2 to 4 words naming what the team makes\", \"steps\": [{{\"key\": \"short-name\", \"seat\": \"<seat id>\", \"title\": \"one line\", \"instructions\": \"what this member must do, complete and self-contained\", \"depends_on\": [\"keys of steps whose results it needs\"]}}], \"final_step\": \"<key of the step that produces the final result>\"}}\n\n\
              Rules:\n\
              - At most {} steps. Use as few as the work needs; one step is fine for small requests.\n\
              - Give each step to the member whose role fits it best.\n\
@@ -1575,7 +1699,7 @@ impl DeskManager {
              - Steps that don't need each other's results must not depend on each other, so they run at the same time.\n\
              - A step that needs another step's output lists it in depends_on; it will receive that step's summary, notes and files.\n\
              - If the work produces several pieces, end with one step that combines them into the final deliverable.\n\
-             - Agents can only read the shared files and write into their own working folder; Continuum saves the final step's files for the user. Never plan deletions.\n\
+             - Agents can only read the shared files and write into their own working folder (subfolders are fine). Continuum saves the final step's files and folders as the result and keeps every other step's work beside it. Never plan deletions.\n\
              - End with one sentence summarizing the plan.\n",
             continuum_core::team::MAX_STEPS
         ));
@@ -1701,11 +1825,36 @@ impl DeskManager {
                 Err(e) => return fail(&e.to_string()),
             }
         }
-        let stored = json!({
+        // The run becomes a project: a folder for its result, under PROJECTS.
+        // A run that's resumed keeps the project it already has.
+        let existing = self
+            .store
+            .team_run(team_id)
+            .ok()
+            .and_then(|t| t.plan)
+            .and_then(|p| p.get("project").cloned());
+        let project = match existing {
+            Some(p) => Some(p),
+            None => match self.create_team_project(planner, plan.name.as_deref()) {
+                Ok((id, root, name)) => {
+                    let p = json!({ "id": id.as_str(), "root": root, "name": name });
+                    self.event(&planner.id, "project", p.clone());
+                    Some(p)
+                }
+                Err(reason) => {
+                    self.event(&planner.id, "project_skipped", json!({ "reason": reason }));
+                    None
+                }
+            },
+        };
+        let mut stored = json!({
             "steps": plan.steps,
             "final_step": final_key,
             "task_ids": ids,
         });
+        if let Some(p) = project {
+            stored["project"] = p;
+        }
         let _ = self
             .store
             .set_team_state(team_id, "running", None, Some(&stored), false);
@@ -1720,6 +1869,224 @@ impl DeskManager {
             json!({ "screens": screens.len(), "moves": moves }),
         );
         self.advance_team(team_id);
+    }
+
+    /// The grant that lets team steps work on a project folder: an active
+    /// folder grant for exactly that folder with every permission, made if
+    /// there isn't one. Opening a project is the user's permission for
+    /// agents to work in it.
+    fn project_grant(&self, root: &Path) -> Result<i64, String> {
+        let real = root.canonicalize().map_err(text)?;
+        let grants = self.store.active_grants().map_err(text)?;
+        if let Some(g) = grants.iter().find(|g| {
+            g.path == real
+                && g.kind == GrantKind::Folder
+                && g.allows(Need::Read)
+                && g.allows(Need::Send)
+                && g.allows(Need::Modify)
+        }) {
+            return Ok(g.id);
+        }
+        let grant = self
+            .store
+            .add_grant(
+                &real,
+                GrantKind::Folder,
+                Access {
+                    read: true,
+                    send: true,
+                    modify: true,
+                },
+            )
+            .map_err(text)?;
+        Ok(grant.id)
+    }
+
+    /// The project folder Continuum made for a step's team run, if any.
+    /// The project a task's notes belong to: its team run's project, if any.
+    fn memory_scope(&self, task: &DeskTask) -> Option<String> {
+        let team = self.store.team_run(task.team_id.as_deref()?).ok()?;
+        let id = team.plan?.get("project")?.get("id")?.as_str()?.to_owned();
+        Some(id)
+    }
+
+    /// The universal memory's section for a run on `request`.
+    fn memory_section(&self, request: &str, project: Option<&str>, effort: Option<&str>) -> String {
+        let notes = self.store.recall(request, project, 12).unwrap_or_default();
+        let recalled: Vec<memory::Recalled> = notes
+            .into_iter()
+            .map(|m| memory::Recalled {
+                project: m.scope != "global",
+                kind: m.kind,
+                text: m.text,
+                pinned: m.pinned,
+            })
+            .collect();
+        memory::prompt_section(&recalled, memory::budget_for_effort(effort), None)
+    }
+
+    /// Adds what a finished run asked Continuum to remember, and records it
+    /// on the task.
+    fn learn(&self, id: &str, message: &str, project: Option<&str>, source: &str) {
+        let mut learned = Vec::new();
+        for note in memory::extract(message) {
+            let scope = memory::scope_for(&note.kind, project);
+            if let Ok(r) = self.store.remember(&scope, &note.kind, &note.text, source) {
+                learned.push(
+                    json!({ "id": r.id, "kind": note.kind, "text": note.text, "merged": r.merged }),
+                );
+            }
+        }
+        if !learned.is_empty() {
+            // The task event also tells the window (the MEMORY drawer
+            // refreshes on it).
+            self.event(id, "remembered", json!({ "notes": learned }));
+        }
+    }
+
+    fn team_project(&self, task: &DeskTask) -> Option<PathBuf> {
+        let team = self.store.team_run(task.team_id.as_deref()?).ok()?;
+        let root = team.plan?.get("project")?.get("root")?.as_str()?.to_owned();
+        Some(PathBuf::from(root))
+    }
+
+    /// Where a finished team step's work is saved: the final step's into
+    /// the run's project, every other step's into `team-work/<step>/` there.
+    /// Without a project, the final step saves as a solo task does and the
+    /// others only pass their work on.
+    fn team_save_to(&self, task: &DeskTask) -> SaveTo {
+        let is_final = self.is_final_step(task);
+        match (self.team_project(task), is_final) {
+            (Some(root), true) => SaveTo::Folder(root),
+            (Some(root), false) => SaveTo::Folder(root.join(TEAM_WORK_DIR).join(safe_name(
+                task.plan_key.as_deref().unwrap_or_default(),
+                "step",
+            ))),
+            (None, true) => SaveTo::SharedFolder,
+            (None, false) => SaveTo::Nowhere,
+        }
+    }
+
+    /// Makes a project for a team run: a new folder inside the folder the
+    /// user shared for it with permission to change files, listed under
+    /// PROJECTS. Without exactly one such folder there's no project, and
+    /// the reason is shown on the team board.
+    fn create_team_project(
+        &self,
+        planner: &DeskTask,
+        name: Option<&str>,
+    ) -> Result<(ProjectId, PathBuf, String), String> {
+        let grants = self.store.active_grants().map_err(text)?;
+        let folders = |only_run: bool| -> Vec<&Grant> {
+            grants
+                .iter()
+                .filter(|g| g.kind == GrantKind::Folder && g.allows(Need::Modify))
+                .filter(|g| !only_run || planner.grant_ids.contains(&g.id))
+                .collect()
+        };
+        let mut candidates = folders(true);
+        if candidates.is_empty() {
+            candidates = folders(false);
+        }
+        let base = match candidates.as_slice() {
+            [one] => one.path.clone(),
+            [] => {
+                return Err(
+                    "Share a folder with permission to change files and the team's work becomes a project there."
+                        .into(),
+                )
+            }
+            _ => {
+                return Err(
+                    "More than one shared folder allows changes, so no project folder was picked."
+                        .into(),
+                )
+            }
+        };
+        let name = name
+            .map(|n| continuum_context::trim(n.trim(), 60))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| name_from_request(&planner.request));
+        let slug = safe_name(&name, "team-project");
+        let mut folder = base.join(&slug);
+        let mut n = 2;
+        while std::fs::symlink_metadata(&folder).is_ok() {
+            folder = base.join(format!("{slug}-{n}"));
+            n += 1;
+            if n > 50 {
+                return Err("Couldn't find a free folder name for the project.".into());
+            }
+        }
+        let root = make_granted_dir(&grants, &folder)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let root = crate::validate::project_folder(
+            &root.to_string_lossy(),
+            home.as_deref(),
+            self.root.parent(),
+        )?;
+        let id = self
+            .store
+            .create_named_project(&root, &name)
+            .map_err(text)?;
+        Ok((id, root, name))
+    }
+
+    /// Once a team run with a project has finished: record what was built
+    /// in the project's memory and take its file snapshot, so work there
+    /// can continue from the result.
+    fn finish_team_project(&self, team_id: &str, all_ok: bool) {
+        let Ok(team) = self.store.team_run(team_id) else {
+            return;
+        };
+        let Some(project) = team.plan.as_ref().and_then(|p| p.get("project")) else {
+            return;
+        };
+        let (Some(id), Some(root)) = (
+            project.get("id").and_then(|v| v.as_str()),
+            project.get("root").and_then(|v| v.as_str()),
+        ) else {
+            return;
+        };
+        let id = ProjectId::new(id);
+        let steps = self.store.team_steps(team_id).unwrap_or_default();
+        let final_key = team
+            .plan
+            .as_ref()
+            .and_then(|p| p.get("final_step"))
+            .and_then(|f| f.as_str())
+            .unwrap_or_default();
+        let summary = steps
+            .iter()
+            .find(|s| s.plan_key.as_deref() == Some(final_key))
+            .and_then(|s| s.result.clone())
+            .unwrap_or_default();
+        let body = format!(
+            "Request: {}\n\n{}{}\n\nEach step's own work is in {TEAM_WORK_DIR}/.",
+            team.request,
+            if all_ok {
+                ""
+            } else {
+                "Some steps didn't finish.\n\n"
+            },
+            continuum_context::trim(&summary, MAX_HANDOFF_CHARS)
+        );
+        let _ = self
+            .store
+            .add_memory(&id, "task_summary", "Built by the team", &body, "team");
+        if let Ok(snap) = continuum_workspace::snapshot(Path::new(root)) {
+            if let Ok(value) = serde_json::to_value(&snap) {
+                let _ = self.store.set_project_snapshot(&id, &value);
+            }
+        }
+        // A restore point for the team's whole result.
+        if let Some(data_dir) = self.root.parent() {
+            let _ = crate::points::record(
+                data_dir,
+                id.as_str(),
+                Path::new(root),
+                &format!("Team: {}", team.request),
+            );
+        }
     }
 
     fn is_final_step(&self, task: &DeskTask) -> bool {
@@ -1871,13 +2238,16 @@ impl DeskManager {
                 }
             }
             let all_ok = work.iter().all(|s| s.state == "completed");
-            let _ = self.store.set_team_state(
+            let finished = self.store.set_team_state(
                 team_id,
                 if all_ok { "completed" } else { "partial" },
                 (!all_ok).then_some("Some steps didn't finish. Resume to run them again."),
                 None,
                 false,
             );
+            if finished.unwrap_or(false) {
+                self.finish_team_project(team_id, all_ok);
+            }
         }
         if let Some(first) = steps.first() {
             self.notify(&first.id);
@@ -2093,19 +2463,272 @@ fn agent_name(agent: &str) -> &'static str {
     }
 }
 
-/// Names of the plain files a step left in its staging folder.
+/// Names of the files and folders (shown with a trailing `/`) a step left
+/// in its staging folder.
 fn output_names(out: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(out)
         .map(|it| {
             it.filter_map(Result::ok)
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter_map(|e| {
+                    let t = e.file_type().ok()?;
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if t.is_dir() && !SKIPPED_NAMES.contains(&n.as_str()) {
+                        Some(format!("{n}/"))
+                    } else if t.is_file() {
+                        Some(n)
+                    } else {
+                        None
+                    }
+                })
                 .filter(|n| n != PLAN_FILE && n != MOVES_FILE && n != HANDOFF_FILE)
                 .collect()
         })
         .unwrap_or_default();
     names.sort();
     names
+}
+
+/// Where a finished step's files and folders are saved for the user.
+enum SaveTo {
+    /// Nowhere: they only pass on to the steps that need them.
+    Nowhere,
+    /// The one shared folder that allows changes; with none, or several,
+    /// the user picks a folder.
+    SharedFolder,
+    /// A folder Continuum made for the work, inside a folder that allows
+    /// changes (a team run's project, or a step's part of it).
+    Folder(PathBuf),
+}
+
+/// Names never copied out of a step's working folder: version-control
+/// data and installed packages are rebuilt, not delivered.
+const SKIPPED_NAMES: &[&str] = &[".git", "node_modules", ".DS_Store"];
+/// A saved folder may hold at most this many files and bytes.
+const MAX_SAVE_FILES: usize = 2_000;
+const MAX_SAVE_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Whether a top-level entry of a step's working folder is delivered to the
+/// user (Continuum's own instruction files and skipped folders aren't).
+fn is_saved_output(name: &str) -> bool {
+    name != NOTES_FILE
+        && name != PLAN_FILE
+        && name != HANDOFF_FILE
+        && name != MOVES_FILE
+        && !SKIPPED_NAMES.contains(&name)
+}
+
+/// Files a saved folder would copy (symlinks and skipped folders aren't).
+fn count_files(dir: &Path) -> usize {
+    plan_copy(dir).map(|p| p.files.len()).unwrap_or(0)
+}
+
+/// What copying a folder out of a working folder would do.
+#[derive(Debug, Default)]
+struct CopyPlan {
+    /// Folders to create, relative, parents first.
+    dirs: Vec<PathBuf>,
+    /// Files to copy, relative.
+    files: Vec<PathBuf>,
+    /// Entries left out: links (which could point anywhere) and files with
+    /// other hard links (whose content may live outside the folder).
+    skipped: usize,
+}
+
+/// Walks `root` without following links and lists what a save would copy.
+/// Refuses folders too big to be a deliverable.
+fn plan_copy(root: &Path) -> Result<CopyPlan, String> {
+    let mut plan = CopyPlan::default();
+    let mut bytes = 0u64;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(root.join(&rel))
+            .map_err(text)?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let child = rel.join(&name);
+            let kind = entry.file_type().map_err(text)?;
+            if kind.is_symlink() {
+                plan.skipped += 1;
+            } else if kind.is_dir() {
+                if SKIPPED_NAMES.contains(&name.to_string_lossy().as_ref()) {
+                    continue;
+                }
+                plan.dirs.push(child.clone());
+                stack.push(child);
+            } else if kind.is_file() {
+                if name == ".DS_Store" {
+                    continue;
+                }
+                let meta = entry.metadata().map_err(text)?;
+                if hard_links(&meta) > 1 {
+                    plan.skipped += 1;
+                    continue;
+                }
+                bytes += meta.len();
+                plan.files.push(child);
+                if plan.files.len() > MAX_SAVE_FILES || bytes > MAX_SAVE_BYTES {
+                    return Err(format!(
+                        "{} is too big to save (more than {MAX_SAVE_FILES} files or {} MB).",
+                        root.display(),
+                        MAX_SAVE_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+        }
+    }
+    plan.dirs.sort();
+    Ok(plan)
+}
+
+#[cfg(unix)]
+fn hard_links(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn hard_links(_meta: &std::fs::Metadata) -> u64 {
+    1
+}
+
+/// Copies a folder from a working folder to `dest` (already checked against
+/// the grants). Never writes through a link that's already at the
+/// destination. Returns how many files were copied and left out.
+pub(crate) fn copy_tree(from: &Path, dest: &Path) -> Result<(usize, usize), String> {
+    let plan = plan_copy(from)?;
+    let refuse_link = |p: &Path| -> Result<(), String> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => Err(format!(
+                "{} is a link, so Continuum didn't write through it.",
+                p.display()
+            )),
+            _ => Ok(()),
+        }
+    };
+    refuse_link(dest)?;
+    std::fs::create_dir_all(dest).map_err(text)?;
+    for dir in &plan.dirs {
+        let target = dest.join(dir);
+        refuse_link(&target)?;
+        std::fs::create_dir_all(&target).map_err(text)?;
+    }
+    for file in &plan.files {
+        let target = dest.join(file);
+        refuse_link(&target)?;
+        std::fs::copy(from.join(file), &target).map_err(text)?;
+    }
+    Ok((plan.files.len(), plan.skipped))
+}
+
+/// Creates `dir` (and any missing parents) when an active grant allows
+/// changes there, and returns its real path.
+fn make_granted_dir(grants: &[Grant], dir: &Path) -> Result<PathBuf, String> {
+    let wanted = normalize(dir);
+    if continuum_core::grant::covering(grants, &wanted, Need::Modify).is_none() {
+        return Err(format!(
+            "Continuum doesn't have permission to change {}.",
+            wanted.display()
+        ));
+    }
+    std::fs::create_dir_all(&wanted).map_err(text)?;
+    let real = wanted.canonicalize().map_err(text)?;
+    if continuum_core::grant::covering(grants, &real, Need::Modify).is_none() {
+        return Err(format!(
+            "Continuum doesn't have permission to change {}.",
+            real.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// A file or folder name made from free text: letters, digits and dashes,
+/// lowercase, at most 40 characters. Plan keys and project names come from
+/// an agent, so this is also what keeps them from naming a path.
+pub(crate) fn safe_name(text: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_owned();
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
+/// A short project name from a request when the coordinator gave none:
+/// its first few words that say what the work is.
+pub(crate) fn name_from_request(request: &str) -> String {
+    const FILLER: &[&str] = &[
+        "a",
+        "an",
+        "the",
+        "me",
+        "my",
+        "us",
+        "our",
+        "make",
+        "build",
+        "create",
+        "please",
+        "can",
+        "you",
+        "i",
+        "want",
+        "need",
+        "and",
+        "on",
+        "of",
+        "for",
+        "with",
+        "to",
+        "it",
+        "do",
+        "amazing",
+        "amzing",
+        "awesome",
+        "great",
+        "nice",
+        "cool",
+        "everything",
+        "coordinate",
+        "together",
+        "share",
+        "tasks",
+        "taks",
+        "team",
+        "all",
+        "agents",
+        "some",
+        "new",
+    ];
+    let words: Vec<String> = request
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .filter(|w| !FILLER.contains(&w.as_str()))
+        .take(3)
+        .collect();
+    if words.is_empty() {
+        "Team project".into()
+    } else {
+        let mut name = words.join(" ");
+        if let Some(first) = name.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        name
+    }
 }
 
 const TEXTUTIL_TYPES: &[&str] = &[
@@ -2293,6 +2916,8 @@ pub struct TeamView {
     state: String,
     detail: Option<String>,
     final_step: Option<String>,
+    /// The project the run works in, if any.
+    project_id: Option<String>,
     created_at: i64,
 }
 
@@ -2357,6 +2982,10 @@ pub fn desk_state(state: State<'_, AppState>) -> CmdResult<DeskView> {
                     .and_then(|f| f.as_str())
                     .map(str::to_owned)
             }),
+            project_id: t
+                .plan
+                .as_ref()
+                .and_then(|p| p.get("project")?.get("id")?.as_str().map(str::to_owned)),
             id: t.id,
             request: t.request,
             coordinator_seat: t.coordinator_seat,
@@ -2555,20 +3184,33 @@ pub fn desk_team_submit(
     state: State<'_, AppState>,
     request: String,
     coordinator_seat: String,
+    project_id: Option<String>,
 ) -> CmdResult<String> {
     let request = crate::validate::text("Request", &request, 20_000, true)?;
-    let grant_ids: Vec<i64> = state
-        .store
-        .active_grants()
-        .map_err(text)?
-        .iter()
-        .map(|g| g.id)
-        .collect();
+    // In a project the team works on the project folder only; outside one,
+    // on everything the user shared.
+    let project = match project_id {
+        Some(id) => Some(TeamProject::of(
+            &state.store.project(&ProjectId::new(id)).map_err(text)?,
+        )),
+        None => None,
+    };
+    let grant_ids: Vec<i64> = if project.is_some() {
+        Vec::new()
+    } else {
+        state
+            .store
+            .active_grants()
+            .map_err(text)?
+            .iter()
+            .map(|g| g.id)
+            .collect()
+    };
     // The orchestrator picks the coordinator; the screen the user had
     // selected is only a preference.
     let team = state
         .desk
-        .start_team(&request, &coordinator_seat, &grant_ids)?;
+        .start_team(&request, &coordinator_seat, &grant_ids, project.as_ref())?;
     Ok(team.id)
 }
 
@@ -2763,7 +3405,9 @@ mod tests {
             codex_id = codex.id,
             claude_id = claude.id
         );
-        let team = desk.start_team(&request, &codex.id, &[grant.id]).unwrap();
+        let team = desk
+            .start_team(&request, &codex.id, &[grant.id], None)
+            .unwrap();
         let started = std::time::Instant::now();
         let team = loop {
             let t = store.team_run(&team.id).unwrap();
@@ -2830,6 +3474,320 @@ mod tests {
         for word in ["apple", "banana", "carrot", "spinach"] {
             assert!(index.contains(word), "index.md is missing {word}");
         }
+    }
+
+    // ------------------------------------------------ folders and projects
+
+    /// A desk with a synthetic store, one shared folder and two screens;
+    /// nothing here starts an agent.
+    struct TestDesk {
+        _root: tempfile::TempDir,
+        shared: PathBuf,
+        store: Arc<Store>,
+        desk: Arc<DeskManager>,
+        grant: i64,
+    }
+
+    fn test_desk(modify: bool) -> TestDesk {
+        use continuum_core::{Clock, SystemClock};
+        // Project folders must be under the home folder, like real ones.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = tempfile::Builder::new()
+            .prefix(".continuum-test-folders-")
+            .tempdir_in(&home)
+            .unwrap();
+        let shared = root.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let shared = shared.canonicalize().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let store = Arc::new(Store::open(&root.path().join("db.sqlite"), clock.clone()).unwrap());
+        let grant = store
+            .add_grant(
+                &shared,
+                GrantKind::Folder,
+                Access {
+                    read: true,
+                    send: true,
+                    modify,
+                },
+            )
+            .unwrap();
+        let desk = Arc::new(DeskManager::new(
+            Arc::new(|_: &str| {}),
+            store.clone(),
+            &root.path().join("data"),
+            Arc::new(CodexAdapter::new(clock.clone())),
+            Arc::new(ClaudeCodeAdapter::new(clock.clone())),
+        ));
+        TestDesk {
+            _root: root,
+            shared,
+            store,
+            desk,
+            grant: grant.id,
+        }
+    }
+
+    impl TestDesk {
+        fn team(&self) -> (TeamRun, DeskTask) {
+            let seat = self.store.seats().unwrap()[0].clone();
+            let team = self
+                .store
+                .create_team_run("make me an amzing website on coffee", Some(&seat.id))
+                .unwrap();
+            let planner = self
+                .store
+                .create_team_step(
+                    &team.id,
+                    &NewStep {
+                        request: "make me an amzing website on coffee",
+                        agent: &seat.agent,
+                        seat_id: Some(&seat.id),
+                        role_id: None,
+                        grant_ids: &[self.grant],
+                        depends_on: &[],
+                        plan_key: PLAN_KEY,
+                        state: "completed",
+                    },
+                )
+                .unwrap();
+            (team, planner)
+        }
+
+        fn step(&self, team: &str, key: &str) -> DeskTask {
+            let seat = self.store.seats().unwrap()[0].clone();
+            self.store
+                .create_team_step(
+                    team,
+                    &NewStep {
+                        request: key,
+                        agent: &seat.agent,
+                        seat_id: Some(&seat.id),
+                        role_id: None,
+                        grant_ids: &[self.grant],
+                        depends_on: &[],
+                        plan_key: key,
+                        state: "running",
+                    },
+                )
+                .unwrap()
+        }
+
+        /// The step's working folder, as an agent would leave it.
+        fn out(&self, task: &str, files: &[(&str, &[u8])]) -> PathBuf {
+            let out = self.desk.task_dir(task).join("out");
+            for (name, bytes) in files {
+                let path = out.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn what_agents_ask_to_remember_comes_back_in_later_prompts() {
+        let td = test_desk(false);
+        let (_team, planner) = td.team();
+        let message = "Built the menu page.\n\nREMEMBER:\n- preference: The user likes warm brown colours and no stock photos\n- decision: The menu data lives in data/menu.json";
+        td.desk
+            .learn(&planner.id, message, Some("proj_x"), "codex · Codex");
+        // In the project: both notes; elsewhere only the preference.
+        let here = td
+            .desk
+            .memory_section("make the menu page warmer", Some("proj_x"), None);
+        assert!(
+            here.contains("preference: The user likes warm brown colours"),
+            "{here}"
+        );
+        assert!(
+            here.contains("decision: The menu data lives in data/menu.json"),
+            "{here}"
+        );
+        assert!(
+            here.contains("REMEMBER:"),
+            "every prompt says how to add notes"
+        );
+        let elsewhere = td.desk.memory_section("write a poem", None, Some("low"));
+        assert!(elsewhere.contains("warm brown"));
+        assert!(
+            !elsewhere.contains("menu.json"),
+            "project notes stay in their project"
+        );
+        // The task records what was learned; learning it again merges.
+        let events = td.store.desk_events(&planner.id).unwrap();
+        assert!(events.iter().any(|e| e.kind == "remembered"));
+        td.desk
+            .learn(&planner.id, message, Some("proj_x"), "claude-code · Claude");
+        let all = td
+            .store
+            .memories(continuum_storage::MemoryQuery::default())
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|m| m.seen == 2));
+    }
+
+    #[test]
+    fn names_from_agents_cant_name_a_path() {
+        assert_eq!(safe_name("Bloom Atlas!", "x"), "bloom-atlas");
+        assert_eq!(safe_name("../../etc/passwd", "x"), "etc-passwd");
+        assert_eq!(safe_name("  /  ", "fallback"), "fallback");
+        assert_eq!(safe_name(&"a".repeat(100), "x").len(), 40);
+        assert_eq!(
+            name_from_request("make me an amzing website on coffee, 3d assets and everything"),
+            "Website coffee 3d"
+        );
+        assert_eq!(name_from_request("make it amazing"), "Team project");
+    }
+
+    #[test]
+    fn a_saved_folder_keeps_its_files_and_leaves_out_links_and_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("site");
+        std::fs::create_dir_all(from.join("js")).unwrap();
+        std::fs::create_dir_all(from.join(".git")).unwrap();
+        std::fs::write(from.join("index.html"), "<h1>Coffee</h1>").unwrap();
+        std::fs::write(from.join("js/app.js"), "console.log(1)").unwrap();
+        std::fs::write(from.join(".git/config"), "x").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), from.join("leak.txt")).unwrap();
+        std::fs::hard_link(dir.path().join("secret.txt"), from.join("linked.txt")).unwrap();
+        let dest = dir.path().join("saved");
+        let (files, skipped) = copy_tree(&from, &dest).unwrap();
+        assert_eq!(
+            (files, skipped),
+            (2, 2),
+            "two files; the link and the hard link left out"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("js/app.js")).unwrap(),
+            "console.log(1)"
+        );
+        assert!(!dest.join("leak.txt").exists() && !dest.join("linked.txt").exists());
+        assert!(!dest.join(".git").exists());
+        assert_eq!(count_files(&from), 2);
+    }
+
+    #[test]
+    fn a_saved_folder_is_never_written_through_a_link_at_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("site");
+        std::fs::create_dir_all(from.join("js")).unwrap();
+        std::fs::write(from.join("js/app.js"), "x").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let dest = dir.path().join("saved");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dest.join("js")).unwrap();
+        assert!(copy_tree(&from, &dest).unwrap_err().contains("is a link"));
+        assert!(!elsewhere.join("app.js").exists());
+    }
+
+    #[test]
+    fn a_team_run_becomes_a_project_holding_every_steps_work() {
+        let t = test_desk(true);
+        let (team, planner) = t.team();
+        let (id, root, name) = t
+            .desk
+            .create_team_project(&planner, Some("Bloom Atlas!"))
+            .unwrap();
+        assert_eq!(name, "Bloom Atlas!");
+        assert_eq!(root, t.shared.join("bloom-atlas"));
+        assert!(t.store.list_projects().unwrap().iter().any(|p| p.id == id));
+        // A second run with the same name gets its own folder.
+        let (_, again, _) = t
+            .desk
+            .create_team_project(&planner, Some("Bloom Atlas"))
+            .unwrap();
+        assert_eq!(again, t.shared.join("bloom-atlas-2"));
+
+        let plan = json!({
+            "final_step": "website",
+            "project": { "id": id.as_str(), "root": root, "name": name },
+        });
+        t.store
+            .set_team_state(&team.id, "running", None, Some(&plan), false)
+            .unwrap();
+        let assets = t.step(&team.id, "assets");
+        let website = t.step(&team.id, "website");
+
+        let out = t.out(
+            &assets.id,
+            &[
+                ("models/cup.glb", &[0u8, 159, 146, 150]),
+                ("licenses.md", b"CC0"),
+            ],
+        );
+        let save_to = t.desk.team_save_to(&assets);
+        t.desk
+            .collect_outputs_with(&assets.id, &out, save_to, false)
+            .unwrap();
+        let part = root.join(TEAM_WORK_DIR).join("assets");
+        assert_eq!(
+            std::fs::read(part.join("models/cup.glb")).unwrap(),
+            [0u8, 159, 146, 150]
+        );
+        assert!(part.join("licenses.md").exists());
+
+        let out = t.out(
+            &website.id,
+            &[
+                ("site/index.html", b"<h1>Bloom Atlas</h1>"),
+                ("site/js/app.js", b"x"),
+                ("README.md", b"Open site/index.html"),
+                (NOTES_FILE, b"notes for the next step"),
+            ],
+        );
+        let save_to = t.desk.team_save_to(&website);
+        t.desk
+            .collect_outputs_with(&website.id, &out, save_to, false)
+            .unwrap();
+        assert!(root.join("site/index.html").exists() && root.join("site/js/app.js").exists());
+        assert!(root.join("README.md").exists());
+        assert!(
+            !root.join(NOTES_FILE).exists(),
+            "Continuum's own notes stay behind"
+        );
+        let actions = t.store.desk_actions(&website.id).unwrap();
+        let folder = actions
+            .iter()
+            .find(|a| a.payload["name"] == "site")
+            .unwrap();
+        assert_eq!(folder.state, "applied");
+        assert_eq!(folder.payload["files"], 2);
+        assert!(folder.outcome.as_deref().unwrap().ends_with("(2 files)"));
+
+        t.desk.finish_team_project(&team.id, true);
+        let memory = t.store.memory(&id).unwrap();
+        assert!(memory.iter().any(|m| m.title == "Built by the team"));
+        assert!(t.store.project_snapshot(&id).unwrap().is_some());
+    }
+
+    #[test]
+    fn without_a_folder_that_allows_changes_there_is_no_project() {
+        let t = test_desk(false);
+        let (team, planner) = t.team();
+        let err = t.desk.create_team_project(&planner, None).unwrap_err();
+        assert!(err.contains("permission to change files"), "{err}");
+        assert!(t.store.list_projects().unwrap().is_empty());
+        // Without a project the final step saves as a solo task does, and
+        // other steps only pass their work on.
+        t.store
+            .set_team_state(
+                &team.id,
+                "running",
+                None,
+                Some(&json!({ "final_step": "website" })),
+                false,
+            )
+            .unwrap();
+        let assets = t.step(&team.id, "assets");
+        let website = t.step(&team.id, "website");
+        assert!(matches!(t.desk.team_save_to(&assets), SaveTo::Nowhere));
+        assert!(matches!(
+            t.desk.team_save_to(&website),
+            SaveTo::SharedFolder
+        ));
     }
 
     /// A throwaway desk for live tests: its own database and data folder
@@ -3099,6 +4057,218 @@ mod tests {
         );
     }
 
+    /// LIVE (Codex only): a team run with a folder that allows changes
+    /// becomes a project there. The final step's folders (not just its top
+    /// files) are saved as the result and every other step's work sits in
+    /// team-work/. `cargo test live_team_run_becomes -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: runs a small Codex team"]
+    async fn live_team_run_becomes_a_project_with_its_folders() {
+        let d = live_desk(&[
+            ("Codex", CODEX, Some("builtin:project-coordinator")),
+            ("Codex 2", CODEX, Some("builtin:ux-writer")),
+            ("Codex 3", CODEX, Some("builtin:frontend-developer")),
+        ]);
+        d.desk.set_health(
+            CLAUDE,
+            Some("kept out of this test so no Claude usage is spent.".into()),
+            Duration::from_secs(3600),
+        );
+        let target = d._root.path().join("my-websites");
+        std::fs::create_dir_all(&target).unwrap();
+        let changeable = d
+            .store
+            .add_grant(
+                &target.canonicalize().unwrap(),
+                GrantKind::Folder,
+                Access {
+                    read: true,
+                    send: true,
+                    modify: true,
+                },
+            )
+            .unwrap();
+        let request = "As a team, make a tiny two-page tea website. One member writes copy.md with a title, \
+                       a tagline and three short tea facts. Then one member builds the site in a site/ folder: \
+                       site/index.html and site/about.html sharing site/css/style.css, using that copy. \
+                       Name the project Tea Notes.";
+        let coordinator = d.seat("Codex");
+        let team = d
+            .desk
+            .start_team(request, &coordinator.id, &[d.grant, changeable.id], None)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let team = loop {
+            let t = d.store.team_run(&team.id).unwrap();
+            if continuum_storage::TERMINAL_TEAM_STATES.contains(&t.state.as_str()) {
+                break t;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(900),
+                "team took too long"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        let steps = d.store.team_steps(&team.id).unwrap();
+        let planner = steps
+            .iter()
+            .find(|s| s.plan_key.as_deref() == Some(PLAN_KEY))
+            .unwrap();
+        let project = d
+            .events(&planner.id)
+            .into_iter()
+            .find(|(k, _)| k == "project" || k == "project_skipped")
+            .expect("the run made a project or said why not");
+        println!("{}: {}", project.0, project.1);
+        for st in &steps {
+            println!(
+                "{:<10} {:<10} {:?}",
+                st.plan_key.clone().unwrap_or_default(),
+                st.state,
+                st.detail
+            );
+            for a in d.store.desk_actions(&st.id).unwrap() {
+                println!(
+                    "    save {} -> {}: {}",
+                    a.payload["name"],
+                    a.state,
+                    a.outcome.unwrap_or_default()
+                );
+            }
+        }
+        println!("team: {} after {:?}", team.state, started.elapsed());
+        assert_eq!(team.state, "completed", "{:?}", team.detail);
+        assert_eq!(project.0, "project");
+        let root = PathBuf::from(project.1["root"].as_str().unwrap());
+        assert!(root.starts_with(target.canonicalize().unwrap()));
+        let listing: Vec<String> = walk(&root);
+        println!("project folder:\n  {}", listing.join("\n  "));
+        assert!(
+            root.join("site/index.html").is_file(),
+            "the final step's folder was saved"
+        );
+        assert!(root.join("site/css/style.css").is_file());
+        assert!(
+            listing
+                .iter()
+                .any(|f| f.starts_with(&format!("{TEAM_WORK_DIR}/"))),
+            "other steps' work kept"
+        );
+        let id = ProjectId::new(project.1["id"].as_str().unwrap());
+        assert!(d.store.list_projects().unwrap().iter().any(|p| p.id == id));
+        assert!(d
+            .store
+            .memory(&id)
+            .unwrap()
+            .iter()
+            .any(|m| m.title == "Built by the team"));
+    }
+
+    /// LIVE (Codex only): a team run started inside a project (as a chat's
+    /// TEAM message does) works on that project and saves its result there,
+    /// with no shared folder needed. `cargo test live_team_inside -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: runs a small Codex team"]
+    async fn live_team_inside_a_project_saves_into_it() {
+        let d = live_desk(&[
+            ("Codex", CODEX, Some("builtin:project-coordinator")),
+            ("Codex 2", CODEX, Some("builtin:ux-writer")),
+            ("Codex 3", CODEX, Some("builtin:frontend-developer")),
+        ]);
+        d.desk.set_health(
+            CLAUDE,
+            Some("kept out of this test so no Claude usage is spent.".into()),
+            Duration::from_secs(3600),
+        );
+        let root = d._root.path().join("Continuum Projects/tea-notes");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Tea notes\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let id = d.store.create_named_project(&root, "Tea notes").unwrap();
+        let project = TeamProject::of(&d.store.project(&id).unwrap());
+        let request = "As a team, make a tiny two-page tea website in this project. One member writes copy.md \
+                       with a title, a tagline and three short tea facts. Then one member builds site/index.html \
+                       and site/about.html sharing site/css/style.css, using that copy.";
+        let coordinator = d.seat("Codex");
+        let team = d
+            .desk
+            .start_team(request, &coordinator.id, &[], Some(&project))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let team = loop {
+            let t = d.store.team_run(&team.id).unwrap();
+            if continuum_storage::TERMINAL_TEAM_STATES.contains(&t.state.as_str()) {
+                break t;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(900),
+                "team took too long"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        for st in d.store.team_steps(&team.id).unwrap() {
+            println!(
+                "{:<12} {:<10} {:?}",
+                st.plan_key.clone().unwrap_or_default(),
+                st.state,
+                st.detail
+            );
+            for a in d.store.desk_actions(&st.id).unwrap() {
+                println!(
+                    "    save {} -> {}: {}",
+                    a.payload["name"],
+                    a.state,
+                    a.outcome.unwrap_or_default()
+                );
+            }
+        }
+        let listing = walk(&root);
+        println!(
+            "team: {} after {:?}\nproject folder:\n  {}",
+            team.state,
+            started.elapsed(),
+            listing.join("\n  ")
+        );
+        assert_eq!(team.state, "completed", "{:?}", team.detail);
+        let plan = team.plan.clone().unwrap();
+        assert_eq!(
+            plan["project"]["id"],
+            id.as_str(),
+            "the run kept the project it started in"
+        );
+        assert!(
+            root.join("site/index.html").is_file(),
+            "the result is in the project"
+        );
+        assert!(listing
+            .iter()
+            .any(|f| f.starts_with(&format!("{TEAM_WORK_DIR}/"))));
+        assert!(d
+            .store
+            .active_grants()
+            .unwrap()
+            .iter()
+            .any(|g| g.path == root && g.allows(Need::Modify)));
+    }
+
+    /// Every file under `root`, relative and sorted.
+    fn walk(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// LIVE (Codex only; Claude is marked unavailable so none of its plan
     /// usage is spent): the orchestrator picks the coordinator, checks the
     /// plan, keeps work off the agent that can't run, and the steps run in
@@ -3129,7 +4299,10 @@ mod tests {
              (the frontend developer) if it can work.",
             claude.id
         );
-        let team = d.desk.start_team(&request, &picked.id, &[d.grant]).unwrap();
+        let team = d
+            .desk
+            .start_team(&request, &picked.id, &[d.grant], None)
+            .unwrap();
         let started = std::time::Instant::now();
         let team = loop {
             let t = d.store.team_run(&team.id).unwrap();

@@ -84,6 +84,8 @@ pub struct ExecutionRequest {
     pub pending_subtasks: Vec<Subtask>,
     /// The only sanctioned way for in-process agents to modify the workspace.
     pub writer: GuardedWriter,
+    /// The model and effort to run with; the default keeps the agent's own.
+    pub model: continuum_core::models::ModelPick,
 }
 
 #[derive(Debug)]

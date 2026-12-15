@@ -159,7 +159,7 @@ impl ContextPackage {
             .filter(|n| {
                 !matches!(
                     n.kind.as_str(),
-                    "note" | "external_changes" | "task_summary"
+                    "note" | "external_changes" | "task_summary" | "universal"
                 )
             })
             .collect();
@@ -175,6 +175,23 @@ impl ContextPackage {
                 let _ = writeln!(out, "\n### {}\n{}", n.title, n.body.trim());
             }
         }
+        // The universal memory: always offered, so every agent can add to it.
+        let remembered: Vec<crate::memory::Recalled> = self
+            .project_memory
+            .iter()
+            .filter(|n| n.kind == "universal")
+            .map(|n| crate::memory::Recalled {
+                pinned: n.title.starts_with('★'),
+                kind: n.title.trim_start_matches('★').trim().to_owned(),
+                text: n.body.trim().to_owned(),
+                project: false,
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "\n{}",
+            crate::memory::prompt_section(&remembered, crate::memory::PROMPT_BUDGET, None)
+        );
         if !reference.is_empty() {
             let _ = writeln!(
                 out,

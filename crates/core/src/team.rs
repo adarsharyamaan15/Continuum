@@ -34,6 +34,10 @@ pub struct TeamPlan {
     /// last step in dependency order.
     #[serde(default)]
     pub final_step: Option<String>,
+    /// A short name for what the team builds; the run's project folder is
+    /// named after it. Untrusted: Continuum turns it into a safe file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Parses the coordinator's plan file. Accepts `steps` or `tasks` as the
@@ -184,6 +188,7 @@ mod tests {
         let mut plan = TeamPlan {
             steps: vec![step("a", "codex", &["b"]), step("b", "claude", &["a"])],
             final_step: None,
+            name: None,
         };
         assert!(validate(&plan, &seats()).unwrap_err().contains("circle"));
         plan.steps = vec![step("a", "nobody", &[])];

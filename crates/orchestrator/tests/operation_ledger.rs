@@ -98,6 +98,7 @@ fn spec(subtasks: &[(&str, bool)]) -> TaskSpec {
             })
             .collect(),
         preferred_agents: vec![continuum_core::AgentId::new(MOCK_CLAUDE_ID)],
+        models: Default::default(),
     }
 }
 

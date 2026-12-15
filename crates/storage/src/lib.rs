@@ -10,16 +10,20 @@
 //!   validated against the state machine before they are written.
 
 mod desk;
+mod memories;
 mod operations;
 mod projects;
 mod roles;
 mod schema;
+mod settings;
 mod team;
 
 pub use desk::{DeskAction, DeskEvent, DeskTask, TERMINAL_DESK_STATES};
+pub use memories::{MemoryEntry, MemoryQuery, Remembered, MAX_MEMORIES};
 pub use operations::{OperationRecord, OperationReport};
 pub use projects::{ImportFailure, MemoryRecord, NewMemory, ProjectRecord};
 pub use roles::{RoleDraft, Seat, MAX_SEATS};
+pub use settings::CustomSkill;
 pub use team::{NewStep, TeamRun, TERMINAL_TEAM_STATES};
 
 use continuum_core::{
@@ -747,6 +751,7 @@ mod tests {
                 idempotent: true,
             }],
             preferred_agents: vec![],
+            models: Default::default(),
         }
     }
 

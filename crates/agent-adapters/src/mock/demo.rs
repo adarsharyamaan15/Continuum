@@ -65,6 +65,7 @@ pub fn task_spec() -> TaskSpec {
             subtask(S5_FINAL_CHECK, "Run the full test suite as a final check"),
         ],
         preferred_agents: vec![],
+        models: Default::default(),
     }
 }
 

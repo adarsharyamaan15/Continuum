@@ -3,8 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   cc,
+  chat,
   desk,
   errorText,
+  type ChatStart,
   type AgentStatus,
   type CommandCenterState,
   type AppGrant,
@@ -27,7 +29,24 @@ import {
 } from "./command-center";
 import { resetsIn } from "./feed";
 import { AMBIENT, ICONS, LAYERS, ZONES, loadFonts, skinStyle, zoneStyle } from "./scene-manifest";
-import type { Project, Seat } from "./api";
+import type { AgentHealthInput, Project, Seat } from "./api";
+import {
+  MemoryPanel,
+  PreviewButton,
+  SkillsPanel,
+  StackPicker,
+  TeamSuggestPanel,
+  UseGallery,
+  suggestionState,
+  type StackPick,
+  type SuggestionState,
+} from "./workbench";
+import { OfficeScene } from "./office";
+import { officeSkin } from "./office-assets";
+
+/** Which scene the command center draws: the office (default) or the classic synthwave desk. */
+type Scene = "office" | "classic";
+const SCENE_KEY = "continuum.scene";
 
 const STATE_LABEL: Record<DeskTask["state"], string> = {
   routing: "Orchestrator routing…",
@@ -81,7 +100,7 @@ export interface ProjectMode {
   tools: React.ReactNode;
   busy: boolean;
   canStop: boolean;
-  onSend: (text: string, agent: string, roleId: string | null) => Promise<void>;
+  onSend: (text: string, agent: string, roleId: string | null, seatId: string | null) => Promise<void>;
   onStop: () => void;
   onClose: () => void;
 }
@@ -96,6 +115,12 @@ export function DeskScreen(props: {
   projects: Project[];
   needsYou: string[];
   onOpenProject: (id: string) => void;
+  /** A team run made a project: the project list needs reloading. */
+  onProjectsChanged?: () => void;
+  /** Every chat is a project: the first message creates one. */
+  onStartChat?: (start: ChatStart) => Promise<void>;
+  /** Leave the open project for a new chat (NEW PROJECT). */
+  onNewChat?: () => void;
   onConnectedAgents: () => void;
   appError: string | null;
   onDismissAppError: () => void;
@@ -144,14 +169,25 @@ export function DeskScreen(props: {
     }
   };
 
+  // Files picked for a project are copied into its inputs/ folder, where its
+  // agents can read them; before the first message they wait for the new
+  // project.
+  const addInputs = async (paths: string[]) => {
+    if (!paths.length) return;
+    const project = props.project;
+    if (project) {
+      await run(() => chat.addInputs(project.id, paths), (added) => setNotice(`Added to inputs/: ${added.join(", ")}`));
+    } else {
+      setPendingInputs((prev) => [...new Set([...prev, ...paths])]);
+    }
+  };
   const pickFiles = async () => {
     const result = await open({ multiple: true, title: "Choose files to work with" });
-    const paths = Array.isArray(result) ? result : result ? [result] : [];
-    if (paths.length) setPending({ paths, kind: "file" });
+    await addInputs(Array.isArray(result) ? result : result ? [result] : []);
   };
   const pickFolder = async () => {
     const result = await open({ directory: true, multiple: false, title: "Choose a folder to work with" });
-    if (typeof result === "string") setPending({ paths: [result], kind: "folder" });
+    if (typeof result === "string") await addInputs([result]);
   };
   const pickApp = async () => {
     const result = await open({
@@ -184,13 +220,89 @@ export function DeskScreen(props: {
     const project = props.project;
     if (!project) return;
     setProjectSeat(target?.id ?? null);
-    void run(() => project.onSend(text, target?.agent ?? selected, target?.role_id ?? null), () => setRequest(""));
+    void run(() => project.onSend(text, target?.agent ?? selected, target?.role_id ?? null, target?.id ?? null), () => setRequest(""));
   };
   const [later, setLater] = useState<string[]>([]);
+  // Before a new project starts, Continuum suggests its team.
+  const [suggestion, setSuggestion] = useState<SuggestionState | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
+  useEffect(() => {
+    if (suggestion && request.trim() !== suggestion.text) setSuggestion(null);
+  }, [request, suggestion]);
+  const health = (): AgentHealthInput => {
+    const of = (id: string) => (props.agents ?? []).find((a) => a.id === id);
+    const ready = (id: string) => {
+      const a = of(id);
+      return a ? a.status === "ready" : true;
+    };
+    const used = (id: string) => Math.max(0, ...(of(id)?.usage ?? []).map((u) => u.percent));
+    return { codex_ready: ready("codex"), claude_ready: ready("claude-code"), codex_used: used("codex"), claude_used: used("claude-code") };
+  };
+  const firstMessage = (text: string): Omit<ChatStart, "agent" | "role_id" | "team" | "seat_id"> => ({
+    request: text,
+    stack: stackPick?.id ?? null,
+    other_stack: stackPick?.other ?? null,
+    skills: chosenSkills,
+    inputs: pendingInputs,
+  });
+  const cleared = () => {
+    setRequest("");
+    setPendingInputs([]);
+    setSuggestion(null);
+  };
+  // Starts the project on the screen picked in the console (no suggestion).
+  const startSolo = (text: string) => {
+    const start = props.onStartChat;
+    if (!start) return;
+    void run(
+      () =>
+        start({
+          ...firstMessage(text),
+          agent: selected,
+          role_id: seat?.role_id ?? null,
+          team: teamMode && !!seat,
+          seat_id: seat?.id ?? null,
+        }),
+      cleared,
+    );
+  };
+  // Adds the suggested team's screens, then starts the project with them:
+  // the coordinator (or the only member) takes the first message.
+  const startWithTeam = (s: SuggestionState) => {
+    const start = props.onStartChat;
+    const members = s.members[s.plan];
+    if (!start || !members.length) return;
+    setSettingUp(true);
+    void run(async () => {
+      try {
+        const made = await cc.teamSetup(
+          members.map((m) => ({
+            role_id: m.role_id,
+            agent: m.agent,
+            seat_id: m.seat_id,
+            model: m.model.pick.model,
+            effort: m.model.pick.effort,
+          })),
+        );
+        refreshCenter();
+        const at = members.findIndex((m) => m.kind === "coordinator");
+        const lead = made[at >= 0 ? at : 0];
+        if (!lead) throw new Error("The team has no screens.");
+        chooseSeat(lead.id);
+        await start({ ...firstMessage(s.text), agent: lead.agent, role_id: lead.role_id, team: made.length > 1, seat_id: lead.id });
+      } finally {
+        setSettingUp(false);
+      }
+    }, cleared);
+  };
   const send = () => {
     const text = request.trim();
     if (!text) return;
     const project = props.project;
+    if (project && teamMode && seat) {
+      void run(() => desk.teamSubmit(text, seat.id, project.id), () => setRequest(""));
+      return;
+    }
     if (project) {
       if (project.busy) return;
       if (!seat) return sendToProject(text, null);
@@ -204,6 +316,15 @@ export function DeskScreen(props: {
         .catch(() => sendToProject(text, seat));
       return;
     }
+    // No project open: this message starts one, after Continuum suggests
+    // the team for it (if that fails, it starts as before).
+    if (props.onStartChat) {
+      if (suggestion?.text === text) return startWithTeam(suggestion);
+      cc.teamSuggest(text, stackPick?.id ?? null, health())
+        .then((view) => setSuggestion(suggestionState(text, view)))
+        .catch(() => startSolo(text));
+      return;
+    }
     if (teamMode && seat) {
       void run(() => desk.teamSubmit(text, seat.id), () => setRequest(""));
       return;
@@ -212,11 +333,26 @@ export function DeskScreen(props: {
   };
 
   const tasks = state?.tasks ?? [];
-  const [drawer, setDrawer] = useState<"projects" | "access" | null>(null);
+  const [drawer, setDrawer] = useState<"projects" | "access" | "skills" | "memory" | null>(null);
+  // A new chat's choices: its stack, extra skills and the files it starts with.
+  const [stackPick, setStackPick] = useState<StackPick | null>(null);
+  const [showStacks, setShowStacks] = useState(false);
+  const [chosenSkills, setChosenSkills] = useState<string[]>([]);
+  const [pendingInputs, setPendingInputs] = useState<string[]>([]);
+  const [projectsRoot, setProjectsRoot] = useState<string | null>(null);
+  useEffect(() => {
+    chat.settings().then((s) => setProjectsRoot(s.projects_root)).catch(() => undefined);
+  }, []);
   const [editing, setEditing] = useState<Seat | "new" | null>(null);
   const [library, setLibrary] = useState(false);
   const [scope, setScope] = useState<"seat" | "all">("all");
   const [hidden, setHidden] = useState(document.hidden);
+  const [scene, setSceneState] = useState<Scene>(() => (localStorage.getItem(SCENE_KEY) === "classic" ? "classic" : "office"));
+  const setScene = (s: Scene) => {
+    setSceneState(s);
+    localStorage.setItem(SCENE_KEY, s);
+  };
+  const office = scene === "office";
   useEffect(() => {
     loadFonts();
     const onChange = () => setHidden(document.hidden);
@@ -235,12 +371,22 @@ export function DeskScreen(props: {
   const teams = state?.teams ?? [];
   // Team steps appear on their team's board; solo tasks on their own.
   const solo = (scope === "seat" && seat ? tasks.filter((t) => t.seat_id === seat.id) : tasks).filter((t) => !t.team_id);
-  const shownTeams = scope === "seat" && seat ? teams.filter((tm) => tasks.some((t) => t.team_id === tm.id && t.seat_id === seat.id)) : teams;
+  // Team runs that belong to a project show in that project.
+  const loose = teams.filter((tm) => !tm.project_id);
+  const shownTeams = scope === "seat" && seat ? loose.filter((tm) => tasks.some((t) => t.team_id === tm.id && t.seat_id === seat.id)) : loose;
   const thread: ({ kind: "task"; task: DeskTask } | { kind: "team"; team: TeamRun })[] = [
     ...solo.map((task) => ({ kind: "task" as const, task, at: task.created_at })),
     ...shownTeams.map((team) => ({ kind: "team" as const, team, at: team.created_at })),
   ].sort((a, b) => a.at - b.at);
   const shown = thread;
+  const focus = scope === "seat" && seat ? seat.id : null;
+  // A team run that made a project: reload the project list once it shows up.
+  const teamProjects = tasks.flatMap((t) => t.events.filter((e) => e.kind === "project").map((e) => String(e.payload.id)));
+  const missingProject = teamProjects.some((id) => !props.projects.some((p) => p.id === id));
+  const onProjectsChanged = props.onProjectsChanged;
+  useEffect(() => {
+    if (missingProject) onProjectsChanged?.();
+  }, [missingProject, onProjectsChanged]);
   const shared = state?.grants.filter((g) => g.access.send).length ?? 0;
   const skins = skinStyle();
   const changed = () => {
@@ -271,20 +417,49 @@ export function DeskScreen(props: {
   return (
     <div
       data-tauri-drag-region
-      className={`stage-root ${hidden ? "paused" : ""} ${skins.classes.join(" ")}`}
-      style={skins.vars as React.CSSProperties}
+      className={`stage-root ${hidden ? "paused" : ""} ${office ? `scene-office ${officeSkin().classes.join(" ")}` : skins.classes.join(" ")}`}
+      style={(office ? officeSkin().vars : skins.vars) as React.CSSProperties}
     >
-      <Layer name="backdrop" file={LAYERS.backdrop} />
+      {!office && <Layer name="backdrop" file={LAYERS.backdrop} />}
       <div className="stage">
-        <Layer name="clouds" file={LAYERS.clouds} />
-        <Layer name="skyline" file={LAYERS.skyline} />
-        <Layer name="circuits" file={LAYERS.circuits} />
-        <Ambient spec={AMBIENT.stars} zone={ZONES.stars} />
-        <Ambient spec={AMBIENT.circuitPulse} zone={ZONES.pulseLeft} />
-        <Ambient spec={AMBIENT.circuitPulse} zone={ZONES.pulseRight} />
-        <Layer name="desk" file={LAYERS.desk} />
-        <Ambient spec={AMBIENT.lamp} zone={ZONES.lamp} />
-        <Ambient spec={AMBIENT.steam} zone={ZONES.steam} />
+        {office ? (
+          <OfficeScene
+            seats={seats}
+            roles={roles}
+            agents={props.agents}
+            tasks={tasks}
+            selectedSeat={seat?.id ?? null}
+            targets={targets}
+            handoffs={offers
+              .map((t) => ({ from: t.seat_id ?? "", to: handoffOffer(t)?.to_seat ?? "" }))
+              .filter((h) => h.from && h.to)}
+            planning={teams
+              .filter((tm) => tm.state === "planning")
+              .map((tm) => tasks.find((t) => t.team_id === tm.id && t.plan_key === "plan")?.seat_id ?? "")
+              .filter(Boolean)}
+            working={props.project?.busy ? projectSeat : null}
+            canAdd={canAdd}
+            paused={hidden}
+            ready={center !== null}
+            onSelect={chooseSeat}
+            onEdit={(s) => setEditing(s)}
+            onAdd={() => setEditing("new")}
+            onShelf={() => setDrawer("projects")}
+            onCabinet={() => setDrawer("access")}
+          />
+        ) : (
+          <>
+            <Layer name="clouds" file={LAYERS.clouds} />
+            <Layer name="skyline" file={LAYERS.skyline} />
+            <Layer name="circuits" file={LAYERS.circuits} />
+            <Ambient spec={AMBIENT.stars} zone={ZONES.stars} />
+            <Ambient spec={AMBIENT.circuitPulse} zone={ZONES.pulseLeft} />
+            <Ambient spec={AMBIENT.circuitPulse} zone={ZONES.pulseRight} />
+            <Layer name="desk" file={LAYERS.desk} />
+            <Ambient spec={AMBIENT.lamp} zone={ZONES.lamp} />
+            <Ambient spec={AMBIENT.steam} zone={ZONES.steam} />
+          </>
+        )}
 
         {/* HUD: brand, drawers, usage */}
         <header className="zone hud" style={zoneStyle(ZONES.hud)} data-tauri-drag-region>
@@ -298,6 +473,16 @@ export function DeskScreen(props: {
             </button>
             <button onClick={() => setLibrary(true)}>
               <Icon file={ICONS.roles} glyph="◆" /> ROLES
+            </button>
+            <button className={drawer === "skills" ? "on" : ""} onClick={() => setDrawer(drawer === "skills" ? null : "skills")}>
+              ✦ SKILLS{!props.project && chosenSkills.length ? ` ${chosenSkills.length}` : ""}
+            </button>
+            <button
+              className={drawer === "memory" ? "on" : ""}
+              onClick={() => setDrawer(drawer === "memory" ? null : "memory")}
+              title="What every agent remembers"
+            >
+              ◉ MEMORY
             </button>
             <button className={drawer === "access" ? "on" : ""} onClick={() => setDrawer(drawer === "access" ? null : "access")}>
               {props.project ? (
@@ -315,42 +500,60 @@ export function DeskScreen(props: {
             <span className="hud-project" title={props.project.root}>
               <Icon file={ICONS.project} glyph="▣" />
               <span className="hud-project-name">{props.project.name.toUpperCase()}</span>
-              <button className="link" onClick={props.project.onClose} title="Close the project" aria-label="Close the project">
-                <Icon file={ICONS.close} glyph="✕" />
+              <button className="link hud-new" onClick={() => (props.onNewChat ?? props.project?.onClose)?.()} title="Leave this project and start a new chat in a new project">
+                ＋ NEW
               </button>
+            </span>
+          )}
+          {props.project && (
+            <span className="hud-buttons">
+              <PreviewButton projectId={props.project.id} onNotice={setNotice} onError={setError} />
             </span>
           )}
           <div className="hud-meters">
             {/* Remaining usage for both plans: Codex from its app server,
                 Claude from Claude Code's own /usage (no model call). */}
-            {(props.agents ?? [])
-              .filter((a) => a.id === "codex" || a.id === "claude-code")
-              .flatMap((a) =>
-                a.usage
-                  .filter((u) => u.window === "five_hour" || u.window === "weekly")
-                  .map((u) => (
-                    <span key={`${a.id}-${u.window}`} className="hud-meter" title={`${a.name}: ${Math.round(u.percent)}% used${u.resets_at ? `, ${resetsIn(u.resets_at)}` : ""}`}>
-                      {a.id === "codex" ? "GPT" : "CLAUDE"} {u.window === "five_hour" ? "5H" : "WEEK"}{" "}
-                      <b className={100 - u.percent <= 15 ? "low" : ""}>{Math.max(0, Math.round(100 - u.percent))}%</b>
+            {(props.agents ?? []).map((a) => {
+              const own = a.id === "codex" || a.id === "claude-code";
+              const label = a.id === "codex" ? "GPT" : a.id === "claude-code" ? "CLAUDE" : a.name.toUpperCase();
+              const windows = own ? a.usage.filter((u) => u.window === "five_hour" || u.window === "weekly") : [];
+              const left = (p: number) => Math.max(0, Math.round(100 - p));
+              const title = [
+                a.billing || a.detail,
+                ...windows.map(
+                  (u) =>
+                    `${u.window === "five_hour" ? "5-hour" : "Weekly"}: ${left(u.percent)}% left${u.resets_at ? `, ${resetsIn(u.resets_at)}` : ""}`,
+                ),
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <span key={a.id} className={`hud-meter hud-agent ${a.status}`} title={title}>
+                  <i className={`led ${a.status === "ready" ? "ok" : a.status === "not_installed" ? "bad" : "warn"}`} />
+                  {label}
+                  {windows.map((u, i) => (
+                    <span key={u.window}>
+                      {i > 0 ? <span className="hud-sep">·</span> : " "}
+                      <b className={100 - u.percent <= 15 ? "low" : ""}>{left(u.percent)}%</b>
                     </span>
-                  )),
-              )}
-            {props.agents?.map((a) => (
-              <span key={a.id} className={`hud-agent ${a.status}`} title={a.billing || a.detail}>
-                <i className={`led ${a.status === "ready" ? "ok" : a.status === "not_installed" ? "bad" : "warn"}`} />
-                {a.id === "codex" ? "GPT" : a.id === "claude-code" ? "CLAUDE" : a.name.toUpperCase()}
-              </span>
-            ))}
+                  ))}
+                </span>
+              );
+            })}
           </div>
         </header>
 
-        {/* Agent screens on both sides of the main display */}
-        <section className="zone seats" style={zoneStyle(ZONES.seatsLeft)} aria-label="Agent screens">
-          <SeatRow {...columnProps} {...grid} side="left" seats={left} withAddSlot={canAdd && addOnLeft} />
-        </section>
-        <section className="zone seats" style={zoneStyle(ZONES.seatsRight)} aria-label="More agent screens">
-          <SeatRow {...columnProps} {...grid} side="right" seats={right} withAddSlot={canAdd && !addOnLeft} />
-        </section>
+        {/* Agent screens on both sides of the main display (classic scene) */}
+        {!office && (
+          <>
+            <section className="zone seats" style={zoneStyle(ZONES.seatsLeft)} aria-label="Agent screens">
+              <SeatRow {...columnProps} {...grid} side="left" seats={left} withAddSlot={canAdd && addOnLeft} />
+            </section>
+            <section className="zone seats" style={zoneStyle(ZONES.seatsRight)} aria-label="More agent screens">
+              <SeatRow {...columnProps} {...grid} side="right" seats={right} withAddSlot={canAdd && !addOnLeft} />
+            </section>
+          </>
+        )}
 
         {/* Main display: the conversation */}
         <section className="zone main-display" style={zoneStyle(ZONES.mainDisplay)}>
@@ -378,7 +581,89 @@ export function DeskScreen(props: {
               </div>
             )}
             {props.project ? (
-              <div className="md-project">{props.project.main}</div>
+              <div className="md-project">
+                {props.project.main}
+                {teams
+                  .filter((tm) => tm.project_id === props.project?.id)
+                  .map((tm) => (
+                    <TeamBoard
+                      key={tm.id}
+                      team={tm}
+                      steps={tasks.filter((t) => t.team_id === tm.id)}
+                      focusSeat={null}
+                      projects={props.projects}
+                      onOpenProject={props.onOpenProject}
+                      seats={seats}
+                      roles={roles}
+                      grants={state?.grants ?? []}
+                      apps={state?.apps ?? []}
+                      run={run}
+                      setNotice={setNotice}
+                    />
+                  ))}
+              </div>
+            ) : suggestion ? (
+              <TeamSuggestPanel
+                suggestion={suggestion}
+                seats={seats}
+                roles={roles}
+                health={health()}
+                busy={settingUp}
+                soloLabel={seat ? `JUST “${seat.label.toUpperCase()}”` : `JUST ONE ${selected === "claude-code" ? "CLAUDE" : "CODEX"}`}
+                onChange={setSuggestion}
+                onAccept={() => startWithTeam(suggestion)}
+                onSolo={() => startSolo(suggestion.text)}
+                onBack={() => setSuggestion(null)}
+              />
+            ) : shown.length === 0 && focus ? (
+              <div className="md-welcome">
+                <h2>NOTHING ON {(seat?.label ?? "THIS SCREEN").toUpperCase()} YET</h2>
+                <p className="muted">Its tasks and its steps in team runs show here. ALL shows every screen.</p>
+              </div>
+            ) : !focus ? (
+              <>
+                <UseGallery
+                  onPick={(use) => {
+                    setRequest(use.prompt);
+                    setStackPick(use.stack ? { id: use.stack, other: null, name: use.stack.replace(/-/g, " ") } : null);
+                    setTeamMode(!!use.team);
+                  }}
+                />
+                {shown.length > 0 && <div className="md-earlier tiny">EARLIER WORK (BEFORE PROJECTS)</div>}
+                {shown.length > 0 && (
+                  <div className="desk-thread">
+                    {shown.map((item) =>
+                      item.kind === "team" ? (
+                        <TeamBoard
+                          key={item.team.id}
+                          team={item.team}
+                          steps={tasks.filter((t) => t.team_id === item.team.id)}
+                          focusSeat={null}
+                          projects={props.projects}
+                          onOpenProject={props.onOpenProject}
+                          seats={seats}
+                          roles={roles}
+                          grants={state?.grants ?? []}
+                          apps={state?.apps ?? []}
+                          run={run}
+                          setNotice={setNotice}
+                        />
+                      ) : (
+                        <DeskTaskCard
+                          key={item.task.id}
+                          task={item.task}
+                          seatLabel={seats.find((x) => x.id === item.task.seat_id)?.label}
+                          roleName={roles.find((r) => r.id === item.task.role_id)?.name}
+                          grants={state?.grants ?? []}
+                          apps={state?.apps ?? []}
+                          run={run}
+                          setNotice={setNotice}
+                        />
+                      ),
+                    )}
+                  </div>
+                )}
+              </>
             ) : shown.length === 0 ? (
               <div className="md-welcome">
                 <h2>WHAT SHOULD WE WORK ON?</h2>
@@ -396,6 +681,9 @@ export function DeskScreen(props: {
                       key={item.team.id}
                       team={item.team}
                       steps={tasks.filter((t) => t.team_id === item.team.id)}
+                      focusSeat={focus}
+                      projects={props.projects}
+                      onOpenProject={props.onOpenProject}
                       seats={seats}
                       roles={roles}
                       grants={state?.grants ?? []}
@@ -437,7 +725,7 @@ export function DeskScreen(props: {
               _
             </span>
           </div>
-          {hint && (hint.suggest === "seat" || (hint.suggest === "team" && !props.project)) && (
+          {hint && (hint.suggest === "seat" || hint.suggest === "team") && (
             <div className="route-hint" title={hint.reason}>
               ⇄ {hint.suggest === "seat" ? `BETTER ON ${hint.to_title.toUpperCase()}` : "LOOKS LIKE TEAM WORK"}
             </div>
@@ -449,7 +737,7 @@ export function DeskScreen(props: {
                 ? props.project.busy
                   ? "Working… you can type your next request."
                   : "What should be done next in this project?"
-                : "Summarize these reports into index.md…"
+                : "Describe what to make: a website, an app, a report… (a new project starts)"
             }
             onChange={(e) => setRequest(e.target.value)}
             onKeyDown={(e) => {
@@ -457,34 +745,36 @@ export function DeskScreen(props: {
             }}
           />
           <div className="console-row">
-            {props.project ? (
-              <button onClick={() => setDrawer("access")}>
-                <Icon file={ICONS.folder} glyph="▣" /> PROJECT TOOLS
+            <button onClick={() => void pickFiles()} title="Copy files into the project's inputs/ folder">
+              <Icon file={ICONS.files} glyph="⎘" /> FILES
+            </button>
+            <button onClick={() => void pickFolder()} title="Copy a folder into the project's inputs/ folder">
+              <Icon file={ICONS.folder} glyph="▣" /> FOLDER
+            </button>
+            {!props.project && (
+              <button className={`stack-toggle ${stackPick ? "on" : ""}`} onClick={() => setShowStacks(true)} title="Start the project from a stack or template">
+                ◇ {stackPick ? stackPick.name.toUpperCase() : "STACK"} ▾
               </button>
-            ) : (
-              <>
-                <button onClick={() => void pickFiles()}>
-                  <Icon file={ICONS.files} glyph="⎘" /> FILES
-                </button>
-                <button onClick={() => void pickFolder()}>
-                  <Icon file={ICONS.folder} glyph="▣" /> FOLDER
-                </button>
-                <button
-                  className={`team-toggle ${teamMode ? "on" : ""}`}
-                  onClick={() => setTeamMode(!teamMode)}
-                  aria-pressed={teamMode}
-                  title="Send the request to the whole team: the selected screen plans, every screen works on its part, and results pass between them"
-                >
-                  <Icon file={ICONS.team} glyph="⚇" /> TEAM
-                </button>
-              </>
+            )}
+            <button
+              className={`team-toggle ${teamMode ? "on" : ""}`}
+              onClick={() => setTeamMode(!teamMode)}
+              aria-pressed={teamMode}
+              title="Send the request to the whole team: a coordinator plans, every screen works on its part, and results pass between them"
+            >
+              <Icon file={ICONS.team} glyph="⚇" /> TEAM
+            </button>
+            {props.project && (
+              <button onClick={() => setDrawer("access")} title="Memory, handoff and sync tools">
+                <Icon file={ICONS.folder} glyph="▣" /> TOOLS
+              </button>
             )}
             <span className="console-hint">
-              {props.project
-                ? `works in ${props.project.root}`
-                : shared > 0
-                  ? `${shared} shared · nothing else readable`
-                  : "nothing shared yet"}{" "}
+              {teamMode
+                ? "team run · uses several agent runs on your plans"
+                : props.project
+                  ? `works in ${props.project.root}`
+                  : `starts a new project${pendingInputs.length ? ` · ${pendingInputs.length} file(s) to copy in` : ""}`}{" "}
               · ⌘↩ to send
             </span>
             {props.project?.canStop ? (
@@ -532,9 +822,13 @@ export function DeskScreen(props: {
           )
         )}
 
-        {/* Props on the desk open the drawers */}
-        <button className="hotspot shelf" style={zoneStyle(ZONES.shelf)} onClick={() => setDrawer("projects")} aria-label="Open projects" title="Projects" />
-        <button className="hotspot cabinet" style={zoneStyle(ZONES.cabinet)} onClick={() => setDrawer("access")} aria-label="Open access" title="Access" />
+        {/* Props on the desk open the drawers (the office draws its own) */}
+        {!office && (
+          <>
+            <button className="hotspot shelf" style={zoneStyle(ZONES.shelf)} onClick={() => setDrawer("projects")} aria-label="Open projects" title="Projects" />
+            <button className="hotspot cabinet" style={zoneStyle(ZONES.cabinet)} onClick={() => setDrawer("access")} aria-label="Open access" title="Access" />
+          </>
+        )}
 
         {drawer && <div className="drawer-scrim" onClick={() => setDrawer(null)} />}
         {drawer === "projects" && (
@@ -546,25 +840,62 @@ export function DeskScreen(props: {
               </button>
             </div>
             <div className="drawer-actions">
-              <button className="primary" onClick={props.onNewProject}>
-                <Icon file={ICONS.add} glyph="+" /> NEW CODE PROJECT
+              <button
+                className="primary"
+                onClick={() => {
+                  setDrawer(null);
+                  props.onNewChat?.();
+                }}
+              >
+                <Icon file={ICONS.add} glyph="+" /> NEW PROJECT
               </button>
+              <button onClick={props.onNewProject}>OPEN A FOLDER AS A PROJECT</button>
               <button onClick={props.onImport}>IMPORT A CHAT</button>
               <button onClick={props.onConnectedAgents}>
                 <Icon file={ICONS.agents} glyph="⚇" /> CONNECTED AGENTS
               </button>
             </div>
             <div className="drawer-list">
-              {props.projects.length === 0 && <p className="tiny muted">No code projects yet.</p>}
+              {props.projects.length === 0 && <p className="tiny muted">No projects yet. Your first chat creates one.</p>}
               {props.projects.map((p) => (
-                <button key={p.id} className="drawer-item" onClick={() => props.onOpenProject(p.id)}>
-                  <span className="project-name">
-                    {p.name}
-                    {props.needsYou.includes(p.id) && <span className="tag attention">needs you</span>}
-                  </span>
-                  <span className="tiny muted ellipsis">{p.root}</span>
-                </button>
+                <div key={p.id} className="drawer-item project-entry">
+                  <button className="project-open" onClick={() => props.onOpenProject(p.id)}>
+                    <span className="project-name">
+                      {p.name}
+                      {props.needsYou.includes(p.id) && <span className="tag attention">needs you</span>}
+                    </span>
+                    <span className="tiny muted ellipsis">
+                      {p.stack ? `${p.stack.replace(/-/g, " ")} · ` : ""}
+                      {p.root}
+                    </span>
+                  </button>
+                  <button className="link tiny" title="Show in Finder" onClick={() => void chat.reveal(p.id)}>
+                    REVEAL
+                  </button>
+                </div>
               ))}
+              <div className="scene-switch tiny">
+                SCENE{" "}
+                <button className={`link tiny ${office ? "on" : ""}`} onClick={() => setScene("office")}>
+                  OFFICE
+                </button>{" "}
+                ·{" "}
+                <button className={`link tiny ${!office ? "on" : ""}`} onClick={() => setScene("classic")}>
+                  CLASSIC
+                </button>
+              </div>
+              <div className="projects-root tiny muted">
+                New projects go in {projectsRoot ?? "~/Continuum Projects"}{" "}
+                <button
+                  className="link tiny"
+                  onClick={async () => {
+                    const folder = await open({ directory: true, multiple: false, title: "Where should new projects go?" });
+                    if (typeof folder === "string") await run(() => chat.setProjectsRoot(folder), (s) => setProjectsRoot(s.projects_root));
+                  }}
+                >
+                  CHANGE
+                </button>
+              </div>
             </div>
             <div className="drawer-foot">
               {props.agents?.map((a) => (
@@ -576,6 +907,29 @@ export function DeskScreen(props: {
             </div>
           </aside>
         )}
+        {drawer === "skills" && (
+          <aside className="zone drawer right" style={zoneStyle(ZONES.drawerRight)}>
+            <div className="drawer-head">
+              <span>SKILLS</span>
+              <button className="link" onClick={() => setDrawer(null)} aria-label="Close">
+                <Icon file={ICONS.close} glyph="✕" />
+              </button>
+            </div>
+            <SkillsPanel projectId={props.project?.id ?? null} chosen={chosenSkills} onChosen={setChosenSkills} />
+          </aside>
+        )}
+        {drawer === "memory" && (
+          <aside className="zone drawer right" style={zoneStyle(ZONES.drawerRight)}>
+            <div className="drawer-head">
+              <span>MEMORY</span>
+              <button className="link" onClick={() => setDrawer(null)} aria-label="Close">
+                <Icon file={ICONS.close} glyph="✕" />
+              </button>
+            </div>
+            <MemoryPanel projectId={props.project?.id ?? null} projectName={props.project?.name ?? null} />
+          </aside>
+        )}
+        {showStacks && <StackPicker value={stackPick} onPick={setStackPick} onClose={() => setShowStacks(false)} />}
         {drawer === "access" && (
           <aside className="zone drawer right" style={zoneStyle(ZONES.drawerRight)}>
             <div className="drawer-head">
@@ -724,6 +1078,10 @@ const TEAM_STATE: Record<TeamRun["state"], string> = {
 function TeamBoard(props: {
   team: TeamRun;
   steps: DeskTask[];
+  /** THIS SCREEN: only this screen's part of the run is shown in full. */
+  focusSeat?: string | null;
+  projects: Project[];
+  onOpenProject: (id: string) => void;
   seats: Seat[];
   roles: { id: string; name: string }[];
   grants: Grant[];
@@ -738,6 +1096,10 @@ function TeamBoard(props: {
   const keyOf = (id: string) => props.steps.find((s) => s.id === id)?.plan_key ?? "?";
   const active = team.state === "planning" || team.state === "running";
   const resumable = ["partial", "interrupted", "failed", "cancelled"].includes(team.state);
+  const focus = props.focusSeat ?? null;
+  const mine = (s: DeskTask) => !focus || s.seat_id === focus;
+  // ALL: every step's card. THIS SCREEN: this screen's steps, including the plan if it coordinated.
+  const cards = focus ? props.steps.filter((s) => s.seat_id === focus) : work;
   return (
     <div className={`team-board ${team.state}`}>
       <div className="team-head">
@@ -756,21 +1118,29 @@ function TeamBoard(props: {
       </div>
       <div className="team-plan tiny">
         {planner && (
-          <span className={`team-chip ${planner.state}`}>
+          <span className={`team-chip ${planner.state} ${mine(planner) ? "" : "dim"}`}>
             PLAN · {label(planner.seat_id)} · {STATE_LABEL[planner.state]}
           </span>
         )}
         {work.map((s) => (
-          <span key={s.id} className={`team-chip ${s.state}`} title={s.request}>
+          <span key={s.id} className={`team-chip ${s.state} ${mine(s) ? "" : "dim"}`} title={s.request}>
             {s.plan_key === team.final_step ? "★ " : ""}
             {s.plan_key} · {label(s.seat_id)}
             {s.depends_on.length > 0 ? ` ⇠ ${s.depends_on.map(keyOf).join(", ")}` : ""} · {STATE_LABEL[s.state]}
           </span>
         ))}
       </div>
-      {planner && <OrchestratorLine planner={planner} />}
+      {planner && <ProjectLine planner={planner} projects={props.projects} onOpen={props.onOpenProject} />}
+      {planner && !focus && <OrchestratorLine planner={planner} />}
       {team.detail && <div className="small muted">{team.detail}</div>}
-      {work.map((s) => (
+      {focus && (
+        <div className="tiny muted">
+          {cards.length === 0
+            ? `${label(focus)} has no part in this run. ALL shows the whole team.`
+            : `${label(focus)}'s part of this run. ALL shows the whole team.`}
+        </div>
+      )}
+      {cards.map((s) => (
         <DeskTaskCard
           key={s.id}
           task={s}
@@ -784,6 +1154,33 @@ function TeamBoard(props: {
       ))}
     </div>
   );
+}
+
+/** The project a team run made for its work, or why it has none. */
+function ProjectLine(props: { planner: DeskTask; projects: Project[]; onOpen: (id: string) => void }) {
+  const made = props.planner.events.find((e) => e.kind === "project")?.payload as { id: string; root: string; name: string } | undefined;
+  const skipped = props.planner.events.find((e) => e.kind === "project_skipped")?.payload as { reason: string } | undefined;
+  if (made) {
+    const listed = props.projects.some((p) => p.id === made.id);
+    return (
+      <div className="orch-line tiny project-line">
+        <span className="orch-tag">▤ PROJECT</span> {made.name} <span className="muted">· {made.root}</span>
+        {listed && (
+          <button className="link tiny" onClick={() => props.onOpen(made.id)}>
+            OPEN ▸
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (skipped) {
+    return (
+      <div className="orch-line tiny project-line">
+        <span className="orch-tag">▤ NO PROJECT</span> <span className="muted">{skipped.reason}</span>
+      </div>
+    );
+  }
+  return null;
 }
 
 /** What the orchestrator decided for a team: coordinator, and who does what. */
@@ -930,7 +1327,8 @@ function AccessPanel(props: {
 }
 
 function savedPath(action: DeskAction): string | null {
-  if (action.kind !== "save") return null;
+  // Only single files open in an app; a saved folder is opened from Finder.
+  if (action.kind !== "save" || action.payload.dir) return null;
   if (action.state === "applied" && action.outcome?.startsWith("Saved ")) return action.outcome.slice(6);
   return action.payload.from ?? null;
 }
@@ -948,8 +1346,11 @@ function DeskTaskCard(props: {
   const [appId, setAppId] = useState<number | null>(null);
   const active = task.state === "running" || task.state === "queued";
   const app = appId ?? props.apps[0]?.id ?? null;
-  const progress = task.events.filter((e) =>
-    ["routed", "rerouted", "handoff_answered", "handed_on", "coordinator", "command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan"].includes(e.kind),
+  const progress = task.events.filter(
+    (e) =>
+      ["routed", "rerouted", "handoff_answered", "handed_on", "coordinator", "project", "project_skipped", "command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan", "remembered"].includes(e.kind) ||
+      // The model a run used, when the screen sets one.
+      (e.kind === "started" && (e.payload.model || e.payload.effort)),
   );
   const chooseFolderAndSave = async (action: DeskAction) => {
     const folder = await open({ directory: true, multiple: false, title: "Save into which folder?" });
@@ -1062,6 +1463,12 @@ function describeEvent(kind: string, p: Record<string, unknown>): string {
       return `ran ${String(p.command ?? "").replace(/^\/bin\/zsh -lc /, "")}${p.exit_code === 0 ? "" : ` (exit ${String(p.exit_code)})`}`;
     case "note":
       return String(p.text ?? "");
+    case "remembered": {
+      const notes = (p.notes as { kind: string; text: string; merged: boolean }[] | undefined) ?? [];
+      return `◉ Remembered ${notes.map((n) => `${n.kind}: ${n.text}${n.merged ? " (again)" : ""}`).join(" · ")}`;
+    }
+    case "started":
+      return p.model || p.effort ? `Started on ${String(p.model ?? "the default model")}${p.effort ? ` · ${String(p.effort)} effort` : ""}` : "";
     case "refused":
       return `Refused a change: ${String(p.reason ?? "")}`;
     case "unexpected":
@@ -1074,6 +1481,10 @@ function describeEvent(kind: string, p: Record<string, unknown>): string {
       const files = (p.files as string[] | undefined) ?? [];
       return files.length ? `⇢ passed on: ${files.join(", ")}` : "⇢ passed on its summary";
     }
+    case "project":
+      return `▤ Made the project ${String(p.name ?? "")} at ${String(p.root ?? "")}`;
+    case "project_skipped":
+      return `▤ No project: ${String(p.reason ?? "")}`;
     case "plan":
       return `Planned ${String(p.steps)} step(s); final: ${String(p.final_step ?? "?")}`;
     case "routed":
@@ -1101,9 +1512,10 @@ function describeAction(a: DeskAction): string {
   const base = (p?: string | null) => (p ? p.split("/").pop() : "");
   if (a.kind === "save") {
     const where = a.payload.to ? `to ${a.payload.to}` : "(choose a folder)";
+    const what = a.payload.dir ? `folder ${a.payload.name}/ (${a.payload.files ?? 0} files)` : a.payload.name;
     if (a.state === "applied") return a.outcome ?? `Saved ${base(a.payload.name)}`;
     if (a.state !== "proposed") return `${base(a.payload.name)}: ${a.outcome ?? a.state}`;
-    return `${a.payload.overwrite ? "Overwrite with" : "Save"} ${a.payload.name} ${where}`;
+    return `${a.payload.overwrite ? (a.payload.dir ? "Add to the existing" : "Overwrite with") : "Save"} ${what} ${where}`;
   }
   if (a.state === "applied") return a.outcome ?? "Moved";
   if (a.state !== "proposed") return `Move ${base(a.payload.from)}: ${a.outcome ?? a.state}`;

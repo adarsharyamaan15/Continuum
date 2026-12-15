@@ -241,6 +241,7 @@ mod tests {
                 idempotent: false,
             }],
             preferred_agents: vec![],
+            models: Default::default(),
         };
         let task = store.create_task(&project, &spec).expect("task");
         (store, task)

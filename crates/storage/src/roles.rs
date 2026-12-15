@@ -17,6 +17,21 @@ pub struct Seat {
     pub agent: String,
     pub role_id: Option<String>,
     pub position: i64,
+    /// The model and effort this screen runs with (`None`: the agent's
+    /// default).
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl Seat {
+    pub fn model_pick(&self) -> continuum_core::models::ModelPick {
+        continuum_core::models::ModelPick {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        }
+    }
 }
 
 /// What the user enters to create or edit a role.
@@ -63,6 +78,8 @@ fn seat_from_row(row: &Row<'_>) -> rusqlite::Result<Seat> {
         agent: row.get(2)?,
         role_id: row.get(3)?,
         position: row.get(4)?,
+        model: row.get(5)?,
+        effort: row.get(6)?,
     })
 }
 
@@ -155,7 +172,7 @@ impl Store {
     pub fn seats(&self) -> Result<Vec<Seat>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, label, agent, role_id, position FROM seats
+            "SELECT id, label, agent, role_id, position, model, effort FROM seats
              WHERE removed_at IS NULL ORDER BY position, created_at",
         )?;
         let rows = stmt.query_map([], seat_from_row)?;
@@ -166,7 +183,7 @@ impl Store {
         let conn = self.conn()?;
         Ok(conn
             .query_row(
-                "SELECT id, label, agent, role_id, position FROM seats WHERE id = ?1 AND removed_at IS NULL",
+                "SELECT id, label, agent, role_id, position, model, effort FROM seats WHERE id = ?1 AND removed_at IS NULL",
                 params![id],
                 seat_from_row,
             )
@@ -205,6 +222,20 @@ impl Store {
         let n = self.conn()?.execute(
             "UPDATE seats SET label = ?2, agent = ?3, role_id = ?4 WHERE id = ?1 AND removed_at IS NULL",
             params![id, label, agent, role_id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Sets the model and effort a screen runs with (`None` for the agent's
+    /// default). The caller validates them.
+    pub fn set_seat_model(
+        &self,
+        id: &str,
+        pick: &continuum_core::models::ModelPick,
+    ) -> Result<bool> {
+        let n = self.conn()?.execute(
+            "UPDATE seats SET model = ?2, effort = ?3 WHERE id = ?1 AND removed_at IS NULL",
+            params![id, pick.model, pick.effort],
         )?;
         Ok(n == 1)
     }

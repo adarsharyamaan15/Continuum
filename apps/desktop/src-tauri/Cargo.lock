@@ -455,6 +455,7 @@ dependencies = [
  "continuum-core",
  "continuum-orchestrator",
  "continuum-storage",
+ "continuum-supervisor",
  "continuum-workspace",
  "serde",
  "serde_json",

@@ -151,14 +151,63 @@ The console's **TEAM** switch sends one request to the whole team. The orchestra
 - starts every step that waits for nothing, at the same time, each on its own screen;
 - starts a waiting step as soon as everything it needs has completed, and gives it the team's request, the whole plan, and each prerequisite's summary, notes (`continuum-notes.md`) and output files (it can read those folders);
 - skips steps whose prerequisite failed, with the reason;
-- saves only the final step's files for the user, and applies file moves once every step is done, so no step loses a file another is reading;
+- makes the run a **project** once the plan is in: a new folder named after the plan's `name` (or the request), inside the one folder shared for the run with permission to change files, listed under PROJECTS. Without exactly one such folder there's no project, and the team board says why;
+- saves the final step's files **and folders** (for example `site/`) into the project as the result, and every other step's work into `team-work/<step>/` beside it; without a project, the final step saves as a solo task does and the other steps only pass their work on. Folders are copied without following links, without `.git` or `node_modules`, and without files that have other hard links, up to 2,000 files and 500 MB; a link already at the destination is never written through;
+- once every step is done, applies file moves (so no step loses a file another is reading), records what was built in the project's memory and takes its file snapshot, so work can continue there in project mode;
 - after a restart, keeps finished steps; **RESUME** re-runs only the unfinished ones; **STOP TEAM** stops all of them.
+
+The main display's **ALL** shows every task and team run; **THIS SCREEN** shows only the selected screen's tasks and, in a team run, only its steps (the rest of the plan stays visible, faded).
 
 On screens: a queued step shows "QUEUED" (`status/blocked.webp`), and a step working from teammates' results shows the `status/receiving.webp` corner overlay. The main display shows each run as a team board (`ui/team-board.png`) with every step's owner, status and prerequisites. Live check (2026-12-12): a Codex coordinator planned three steps; Codex and Claude ran their steps in parallel and a Codex step combined both outputs, in 60 seconds (`live_team_runs_independent_steps_together_and_passes_results_on`).
 
+## The office scene (default)
+
+The command center is drawn as a top-down pixel office (`src/office.tsx`, `src/office-layout.ts`, `src/office-assets.ts`); the earlier synthwave desk is still there as **CLASSIC** (PROJECTS drawer → SCENE).
+
+- **Layout:** the room is 30 × 16.875 tiles. The main display is the wall screen, the console is the reception desk, the bookshelf opens PROJECTS, and the filing cabinet opens ACCESS.
+- **Desks:** 12 spots, 6 on each side of the screen. The top and bottom rows face you (the person sits behind the desk), and the middle row faces the screens (the monitor shows the state in the agent's colour).
+- **Each screen keeps its desk and its person** (stored per screen). A new screen gets the first free spot, where the dashed **+** is. **☺** on a nameplate changes who sits there; **⚙** edits the screen.
+- **A new screen:** the boxes arrive and unpack into a desk, and the person walks in through the door (which opens) to their chair.
+- **What people do:**
+  - **Working:** they type, with a typing bubble; a screen facing you glows blue for Codex or orange for Claude.
+  - **Done:** they stand up and celebrate, then sit with ✓.
+  - **Failed:** "!" appears.
+  - **Waiting:** sleepy eyes appear.
+  - **Handoff:** they carry a folder to the target desk, which pulses, and wait there with "?" until you answer.
+  - **Team planning:** the coordinator thinks at the whiteboard.
+  - **Idle:** now and then they visit the coffee machine, water cooler or sofa.
+  - **Agent offline:** they leave through the door and come back when it's ready.
+  - **Screen removed:** they leave for good.
+- **Walking:** people take L-shaped routes on a half-tile grid (A\* with a turn cost) that keeps them off desks, furniture and the screen. Everyone is drawn by their feet, nearest in front.
+- **Art:** every piece uses `src/assets/office/` when the file exists, otherwise a CSS placeholder. The 9-slice frames for the wall screen, reception desk and nameplates come from `ui/`. See [OFFICE_ASSET_PROMPT.md](OFFICE_ASSET_PROMPT.md).
+
+## Every chat is a project (ADR 0009)
+
+- **New chat:** with no project open, the main display shows **WHAT DO YOU WANT TO MAKE?** It offers a use-case gallery: about 40 starts in 8 groups (websites, apps, games, data, writing, research, files, automations). A card fills the console and presets the stack and TEAM. Desk work from before projects is listed under "Earlier work".
+- **The console:**
+  - **◇ STACK ▾** opens the stack picker: 82 stacks in 10 groups with search, a "needs Node.js · starter" tag when a tool is missing, **Other…** for any stack in your own words, and **No stack**.
+  - **FILES** / **FOLDER** pick files that are copied into the project's `inputs/`.
+  - **TEAM** runs the chat as a team.
+- **Suggested team:** before anything is created, **START** shows **SUGGESTED TEAM FOR THIS PROJECT** on the main display (`crates/core/src/team_builder.rs`, command `team_suggest`). It's local and instant; no model is asked.
+  - **Roles:** the request is matched against the built-in roles' keyword lists (as the orchestrator does), and the chosen stack adds the roles it always needs (a Three.js site brings a 3D artist, FastAPI a backend developer and a database engineer). A role joins on a strong match or because the stack needs it, never on one passing word.
+  - **Shape:** up to 4 workers (fewer for small requests), a **Project coordinator** when there are two or more, and a reviewer for build work (**QA / test engineer**, or **Code reviewer** for backend and CLI stacks). At most 6 members.
+  - **Codex or Claude:** each new screen gets the role's preferred agent. An agent that isn't ready or has used 85% or more of a usage window gets no new screens if the other is fine. Otherwise new screens are spread so neither agent gets more than about 60%.
+  - **Your screens:** a screen you already have with the same role is reused, keeping its agent. New screens stop at the 12-screen limit: the reviewer is left out first, then the coordinator, then the least-needed worker, and the panel says who.
+  - **Panel:** each member shows its role, why it's there, Codex or Claude (**⇄** switches a new screen), and whether it's a new screen or yours. **✕** leaves a member out. The foot shows how many screens are new and the minimum number of agent runs.
+  - **START WITH THIS TEAM** (focused, so Enter accepts) adds the screens (`team_setup`; in the office their desks arrive and the people walk in), then starts the project: as a team run led by the coordinator, or on the single member's screen. **JUST “…”** starts on the screen picked in the console, as before. **BACK**, or editing the request, closes the panel. If the suggestion can't be made, START works as before.
+- **START WITH THIS TEAM** (or JUST “…”) creates `~/Continuum Projects/<name>/` (changeable in PROJECTS), sets it up, and sends the message. The setup log shows on the main display.
+- **Staying in a project:** the app reopens the last project at launch. The top bar's project chip has **＋ NEW**, which leaves it for a new chat. PROJECTS lists every project with its stack and a **REVEAL** (in Finder) button.
+- **✦ SKILLS** (top bar): browse the 52 built-in skills and your own. In a project, the switches install or remove a skill for both agents. Before a chat, they pick skills for the next project. **+ WRITE A SKILL** saves your own.
+- **Inside a project:**
+  - the conversation;
+  - the project's team boards (team runs now work inside projects);
+  - **⟲ CHECKPOINTS**, with **CHANGES** (file list, per-file diff, line comments, **SEND COMMENTS TO …**) and **UNDO TO HERE** (shows the files first; can itself be undone), see ADR 0010;
+  - **▶ PREVIEW** in the top bar runs the project and opens it in a Preview window (↗ opens it in your browser, ■ stops it).
+- **The top bar** shows one compact meter per agent: its status light, then the 5-hour and weekly usage left (details on hover).
+
 ## Projects in the command center
 
-Opening a code project keeps the command center: the top bar shows the project (✕ closes it), the main display shows its conversation, approvals and recovery cards, the console sends requests to the project through the selected screen's agent (with its role as the task's first constraint), and **TOOLS** opens memory, handoff and sync in the right drawer.
+Opening a project keeps the command center: the top bar shows the project (＋ NEW leaves it), the main display shows its conversation, approvals and recovery cards, the console sends requests to the project through the selected screen's agent (with its role as the task's first constraint), and **TOOLS** opens memory, handoff and sync in the right drawer.
 
 ## Usage
 
@@ -168,7 +217,6 @@ Live checks (2026-12-13, Codex only; Claude was kept out to save its plan usage)
 
 ## Not built yet
 
-- Team runs inside code projects (team mode is for shared files and folders; project requests go to one screen at a time).
 - Agents talking back and forth mid-step: results pass forward along the plan or through an accepted handoff, not as a live chat. A team step can't ask to hand work on; the coordinator's plan decides who does what.
 - The orchestrator matches words, not meaning: it can miss a fit phrased in unusual terms, and the user can always keep a request where they sent it.
 - Per-seat usage (Codex reports account-wide usage; Claude Code reports nothing until a limit is hit).

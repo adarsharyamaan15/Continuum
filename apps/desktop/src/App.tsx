@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
+  chat,
   errorText,
   type AgentStatus,
+  type ChatStart,
+  type RestorePoint,
   type Approval,
   type EngineEvent,
   type MemoryItem,
@@ -14,13 +17,25 @@ import {
 import { agentLabel, describe, type FeedItem } from "./feed";
 import { DeskScreen } from "./desk";
 import { AgentsModal, HandoffModal, ImportModal, NewProjectModal, SyncModal } from "./modals";
+import { ChangesReview, Checkpoints, SetupLog } from "./workbench";
+
+const LAST_PROJECT = "continuum.project";
 
 type Modal = "agents" | "new" | "import" | "handoff" | "sync" | null;
 
 export default function App() {
   const [agents, setAgents] = useState<AgentStatus[] | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
+  // The open project is remembered: Continuum reopens it at launch, and you
+  // stay in it until NEW PROJECT.
+  const [selected, setSelectedState] = useState<string | null>(null);
+  const setSelected = useCallback((id: string | null) => {
+    setSelectedState(id);
+    if (id) localStorage.setItem(LAST_PROJECT, id);
+    else localStorage.removeItem(LAST_PROJECT);
+  }, []);
+  // Setup output of projects Continuum is creating, by project.
+  const [setup, setSetup] = useState<Record<string, { lines: string[]; running: boolean }>>({});
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [modal, setModal] = useState<Modal>(null);
@@ -48,9 +63,30 @@ export default function App() {
 
   useEffect(() => {
     refreshAgents();
-    // Every launch starts on the dashboard; projects open from the sidebar.
-    refreshProjects().catch((e) => setError(errorText(e)));
+    refreshProjects()
+      .then((list) => {
+        const last = localStorage.getItem(LAST_PROJECT);
+        if (last && list.some((p) => p.id === last)) setSelectedState(last);
+        else localStorage.removeItem(LAST_PROJECT);
+      })
+      .catch((e) => setError(errorText(e)));
   }, [refreshAgents, refreshProjects]);
+
+  useEffect(() => {
+    const stop = listen<{ project_id: string; kind: string; text: string }>("continuum-setup", ({ payload }) => {
+      setSetup((prev) => {
+        const cur = prev[payload.project_id] ?? { lines: [], running: true };
+        const lines = payload.text ? [...cur.lines, payload.text].slice(-400) : cur.lines;
+        return { ...prev, [payload.project_id]: { lines, running: payload.kind === "line" ? cur.running : false } };
+      });
+      if (payload.kind === "done") {
+        void refreshProjects();
+        if (payload.project_id === selectedRef.current) void refreshDetail(payload.project_id);
+      }
+      if (payload.kind === "failed") setError(payload.text);
+    });
+    return () => void stop.then((f) => f());
+  }, [refreshProjects, refreshDetail]);
 
   useEffect(() => {
     if (!selected) {
@@ -127,6 +163,14 @@ export default function App() {
     projects,
     needsYou: projects.filter((p) => approvals.some((a) => a.project_id === p.id)).map((p) => p.id),
     onOpenProject: (id: string) => setSelected(id),
+    onStartChat: async (start: ChatStart) => {
+      const project = await chat.start(start);
+      setSetup((prev) => ({ ...prev, [project.id]: { lines: [], running: true } }));
+      await refreshProjects();
+      setSelected(project.id);
+    },
+    onNewChat: () => setSelected(null),
+    onProjectsChanged: () => void refreshProjects().catch((e) => setError(errorText(e))),
     onConnectedAgents: () => setModal("agents" as const),
     appError: error,
     onDismissAppError: () => setError(null),
@@ -144,6 +188,7 @@ export default function App() {
           onHandoff={() => setModal("handoff")}
           onSync={() => setModal("sync")}
           onClose={() => setSelected(null)}
+          setupLog={setup[detail.project.id]}
         />
       ) : (
         <DeskScreen {...deskProps} />
@@ -164,15 +209,22 @@ function ProjectStage(props: {
   onHandoff: () => void;
   onSync: () => void;
   onClose: () => void;
+  setupLog?: { lines: string[]; running: boolean };
 }) {
   const { detail, approvals } = props;
+  const [reviewing, setReviewing] = useState<RestorePoint | null>(null);
+  const [cpNotice, setCpNotice] = useState<string | null>(null);
   const { project } = detail;
   const activeTask = [...detail.tasks].reverse().find(
     (t) => !["completed", "failed", "cancelled", "paused", "interrupted"].includes(t.state),
   );
-  const busy = detail.running || !!activeTask;
+  const busy = detail.running || !!activeTask || !!props.setupLog?.running;
+  // Checkpoints reload whenever a turn finishes.
+  const finishedTurns = detail.tasks.filter((t) => ["completed", "failed", "cancelled", "paused", "interrupted"].includes(t.state)).length;
+  const lastAgent = [...detail.tasks].reverse().find((t) => t.agent)?.agent ?? "auto";
   const main = (
     <>
+      {props.setupLog && <SetupLog lines={props.setupLog.lines} running={props.setupLog.running} />}
       <Conversation
         detail={detail}
         onResume={async (taskId) => {
@@ -192,6 +244,33 @@ function ProjectStage(props: {
           onAnswered={() => props.onApprovalAnswered(a.request_id)}
         />
       ))}
+      {cpNotice && (
+        <div className="md-line info" onClick={() => setCpNotice(null)}>
+          ▸ {cpNotice}
+        </div>
+      )}
+      <Checkpoints
+        projectId={project.id}
+        busy={busy}
+        version={finishedTurns + (props.setupLog?.running ? 0 : 1)}
+        onReview={setReviewing}
+        onNotice={(text) => {
+          setCpNotice(text);
+          void props.onChanged();
+        }}
+      />
+      {reviewing && (
+        <ChangesReview
+          projectId={project.id}
+          point={reviewing}
+          targetLabel={lastAgent === "claude-code" ? "Claude" : lastAgent === "codex" ? "Codex" : "the agent"}
+          onClose={() => setReviewing(null)}
+          onSend={async (message) => {
+            await api.sendMessage(project.id, message, lastAgent, null);
+            await props.onChanged();
+          }}
+        />
+      )}
     </>
   );
   const tools = (
@@ -236,8 +315,8 @@ function ProjectStage(props: {
         tools,
         busy,
         canStop: !!activeTask,
-        onSend: async (text, agent, roleId) => {
-          await api.sendMessage(project.id, text, agent, roleId);
+        onSend: async (text, agent, roleId, seatId) => {
+          await api.sendMessage(project.id, text, agent, roleId, seatId);
           await props.onChanged();
         },
         onStop: () => {

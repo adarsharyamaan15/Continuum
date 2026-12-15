@@ -28,6 +28,10 @@ export interface Project {
   root: string;
   agent: string;
   allow_mixed_handoffs: boolean;
+  /** The stack the project started from (see `chat.stacks`). */
+  stack: string | null;
+  /** "running" while Continuum sets the project up. */
+  setup: string | null;
 }
 
 export interface OperationInfo {
@@ -114,8 +118,8 @@ export const api = {
   setProjectAgent: (projectId: string, agent: string) =>
     invoke<void>("set_project_agent", { projectId, agent }),
   projectDetail: (projectId: string) => invoke<ProjectDetail>("project_detail", { projectId }),
-  sendMessage: (projectId: string, textInput: string, agent: string, roleId?: string | null) =>
-    invoke<string>("send_message", { projectId, textInput, agent, roleId: roleId ?? null }),
+  sendMessage: (projectId: string, textInput: string, agent: string, roleId?: string | null, seatId?: string | null) =>
+    invoke<string>("send_message", { projectId, textInput, agent, roleId: roleId ?? null, seatId: seatId ?? null }),
   resumeTask: (taskId: string) => invoke<void>("resume_task", { taskId }),
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
   answerApproval: (requestId: string, approve: boolean, remember: boolean) =>
@@ -159,7 +163,8 @@ export interface DeskEvent {
 export interface DeskAction {
   id: number;
   kind: "save" | "move";
-  payload: { from?: string; to?: string | null; name?: string; overwrite?: boolean };
+  /** `dir`: a folder, with `files` inside it, saved as a whole. */
+  payload: { from?: string; to?: string | null; name?: string; overwrite?: boolean; dir?: boolean; files?: number };
   needs_approval: boolean;
   state: "proposed" | "applied" | "discarded" | "failed";
   outcome: string | null;
@@ -203,6 +208,8 @@ export interface TeamRun {
   state: "planning" | "running" | "completed" | "partial" | "failed" | "cancelled" | "interrupted";
   detail: string | null;
   final_step: string | null;
+  /** The project the run works in, if any. */
+  project_id: string | null;
   created_at: number;
 }
 
@@ -238,8 +245,8 @@ export const desk = {
   routePreview: (request: string, seatId: string) =>
     invoke<RoutePreview>("desk_route_preview", { request, seatId }),
   cancel: (taskId: string) => invoke<boolean>("desk_cancel", { taskId }),
-  teamSubmit: (request: string, coordinatorSeat: string) =>
-    invoke<string>("desk_team_submit", { request, coordinatorSeat }),
+  teamSubmit: (request: string, coordinatorSeat: string, projectId?: string | null) =>
+    invoke<string>("desk_team_submit", { request, coordinatorSeat, projectId: projectId ?? null }),
   teamCancel: (teamId: string) => invoke<void>("desk_team_cancel", { teamId }),
   teamResume: (teamId: string) => invoke<void>("desk_team_resume", { teamId }),
   apply: (actionId: number, folder?: string) => invoke<string>("desk_apply", { actionId, folder: folder ?? null }),
@@ -273,6 +280,9 @@ export interface Seat {
   agent: "codex" | "claude-code";
   role_id: string | null;
   position: number;
+  /** The model and effort this screen runs with (null: the agent's default). */
+  model?: string | null;
+  effort?: string | null;
 }
 
 export interface CommandCenterState {
@@ -282,7 +292,121 @@ export interface CommandCenterState {
   max_seats: number;
 }
 
+export interface ModelPick {
+  model: string | null;
+  effort: string | null;
+}
+
+export type ModelTier = "light" | "standard" | "strong" | "top";
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  description: string;
+  tier: ModelTier;
+  efforts: string[];
+  default_effort: string | null;
+  is_default: boolean;
+}
+
+export interface ModelCatalog {
+  codex: ModelInfo[];
+  claude: ModelInfo[];
+  codex_note: string | null;
+}
+
+/** Tokens per run (new input + output) in the user's own recent runs. */
+export interface UsageHistory {
+  codex_runs: number;
+  codex_median: number | null;
+  claude_runs: number;
+  claude_median: number | null;
+}
+
+export type TeamPlan = "best" | "balanced" | "lowest";
+
+/** A member of the team Continuum suggests for a new project. */
+export interface TeamMember {
+  role_id: string;
+  role_name: string;
+  category: string;
+  /** "codex" or "claude-code". */
+  agent: string;
+  /** Why this role is on the team. */
+  reason: string;
+  /** A screen the user already has that fills this place. */
+  seat_id: string | null;
+  kind: "worker" | "coordinator" | "reviewer";
+  /** The model and effort the plan gives this member. */
+  model: { pick: ModelPick; label: string; why: string };
+}
+
+export interface TeamSuggestion {
+  plan: TeamPlan;
+  members: TeamMember[];
+  team: boolean;
+  summary: string;
+  /** Roles left out for lack of room. */
+  left_out: string[];
+}
+
+/** The three plans for a new project, with what the pickers need. */
+export interface SuggestionView {
+  plans: TeamSuggestion[];
+  /** How many more screens can be added. */
+  room: number;
+  models: ModelCatalog;
+  history: UsageHistory;
+}
+
+/** A note in the universal memory every agent shares. */
+export interface MemoryEntry {
+  id: number;
+  /** "global", or a project id. */
+  scope: string;
+  kind: "preference" | "decision" | "fact" | "lesson" | "summary";
+  text: string;
+  source: string;
+  pinned: boolean;
+  uses: number;
+  seen: number;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number | null;
+}
+
+export interface MemoryView {
+  entries: MemoryEntry[];
+  global: number;
+  project: number;
+  max: number;
+}
+
+export const memory = {
+  list: (query: string | null, scope: string | null, projectId: string | null) =>
+    invoke<MemoryView>("memory_list", { query, scope, projectId }),
+  add: (textInput: string, kind: string, scope: string) => invoke<MemoryEntry>("memory_add", { textInput, kind, scope }),
+  update: (id: number, textInput: string, kind: string, pinned: boolean, scope: string) =>
+    invoke<boolean>("memory_update", { id, textInput, kind, pinned, scope }),
+  remove: (id: number) => invoke<boolean>("memory_delete", { id }),
+};
+
+export interface AgentHealthInput {
+  codex_ready: boolean;
+  claude_ready: boolean;
+  codex_used: number;
+  claude_used: number;
+}
+
 export const cc = {
+  teamSuggest: (request: string, stack: string | null, health: AgentHealthInput) =>
+    invoke<SuggestionView>("team_suggest", { request, stack, health }),
+  teamSetup: (
+    members: { role_id: string; agent: string; seat_id: string | null; model: string | null; effort: string | null }[],
+  ) => invoke<Seat[]>("team_setup", { members }),
+  modelsCatalog: () => invoke<{ models: ModelCatalog; history: UsageHistory }>("models_catalog"),
+  seatModel: (seatId: string, model: string | null, effort: string | null) =>
+    invoke<boolean>("seat_model", { seatId, model, effort }),
   state: () => invoke<CommandCenterState>("command_center"),
   seatAdd: (label: string, agent: string, roleId: string | null) =>
     invoke<Seat>("seat_add", { label, agent, roleId }),
@@ -307,4 +431,102 @@ export interface AcpAgentConfig {
 export const acpApi = {
   list: () => invoke<AcpAgentConfig[]>("acp_agents"),
   save: (configs: AcpAgentConfig[]) => invoke<void>("save_acp_agents", { configs }),
+};
+
+// ------------------------------------------------- every chat is a project
+
+export interface StackChoice {
+  id: string;
+  name: string;
+  group: string;
+  group_label: string;
+  summary: string;
+  needs: string[];
+  needs_labels: string[];
+  /** The official setup command, as it would run. */
+  command: string | null;
+  dev: string | null;
+  port: number | null;
+  /** Tools this Mac is missing (then a built-in starter is written). */
+  missing: string[];
+}
+
+export interface ChatStart {
+  request: string;
+  stack: string | null;
+  other_stack: string | null;
+  skills: string[];
+  agent: string;
+  role_id: string | null;
+  team: boolean;
+  seat_id: string | null;
+  inputs: string[];
+}
+
+export interface AppSettings {
+  projects_root: string;
+  default_projects_root: string;
+}
+
+export const chat = {
+  start: (start: ChatStart) => invoke<Project>("start_chat", { start }),
+  stacks: () => invoke<StackChoice[]>("stack_catalog"),
+  settings: () => invoke<AppSettings>("app_settings"),
+  setProjectsRoot: (path: string | null) => invoke<AppSettings>("set_projects_root", { path }),
+  addInputs: (projectId: string, paths: string[]) => invoke<string[]>("project_add_inputs", { projectId, paths }),
+  reveal: (projectId: string) => invoke<void>("reveal_project", { projectId }),
+};
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  category: string;
+  builtin: boolean;
+  id: string | null;
+}
+
+export const skills = {
+  catalog: () => invoke<SkillInfo[]>("skill_catalog"),
+  inProject: (projectId: string) => invoke<string[]>("project_skills", { projectId }),
+  set: (projectId: string, name: string, on: boolean) => invoke<string[]>("set_project_skill", { projectId, name, on }),
+  save: (name: string, description: string, body: string) => invoke<void>("save_custom_skill", { name, description, body }),
+  remove: (id: string) => invoke<void>("delete_custom_skill", { id }),
+};
+
+export interface RestorePoint {
+  id: string;
+  label: string;
+  at_ms: number;
+  files_changed: number;
+}
+
+export interface FileChange {
+  path: string;
+  kind: "added" | "modified" | "deleted";
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface RestorePlan {
+  write: string[];
+  remove: string[];
+}
+
+export const points = {
+  list: (projectId: string) =>
+    invoke<{ unavailable: string | null; points: RestorePoint[] }>("restore_points", { projectId }),
+  changes: (projectId: string, point: string, from?: string | null) =>
+    invoke<FileChange[]>("restore_changes", { projectId, point, from: from ?? null }),
+  patch: (projectId: string, point: string, path: string, from?: string | null) =>
+    invoke<string>("restore_patch", { projectId, point, path, from: from ?? null }),
+  plan: (projectId: string, point: string) => invoke<RestorePlan>("restore_plan", { projectId, point }),
+  restore: (projectId: string, point: string) =>
+    invoke<{ before: RestorePoint | null; written: number; removed: number }>("restore_to", { projectId, point }),
+};
+
+export const preview = {
+  start: (projectId: string) => invoke<{ url: string | null }>("preview_start", { projectId }),
+  stop: (projectId: string) => invoke<void>("preview_stop", { projectId }),
+  status: (projectId: string) => invoke<{ url: string | null }>("preview_status", { projectId }),
+  openInBrowser: (projectId: string) => invoke<void>("preview_open_in_browser", { projectId }),
 };

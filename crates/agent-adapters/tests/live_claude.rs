@@ -62,6 +62,7 @@ async fn claude_completes_a_small_real_task() {
             idempotent: true,
         }],
         writer: ws.writer(lease),
+        model: Default::default(),
     };
 
     let mut run = adapter.start(request).await.expect("start");

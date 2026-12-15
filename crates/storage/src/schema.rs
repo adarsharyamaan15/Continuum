@@ -287,6 +287,59 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE desk_tasks ADD COLUMN plan_key TEXT;
     CREATE INDEX desk_tasks_by_team ON desk_tasks(team_id);
     "#,
+    // v9: app settings (where new projects are created, the last open
+    // project) and the user's own skills, written into projects next to
+    // the built-in ones.
+    r#"
+    CREATE TABLE app_settings (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+    );
+    CREATE TABLE custom_skills (
+        id           TEXT PRIMARY KEY,
+        name         TEXT NOT NULL,
+        description  TEXT NOT NULL,
+        body         TEXT NOT NULL,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL,
+        deleted_at   INTEGER
+    );
+    CREATE UNIQUE INDEX custom_skills_by_name ON custom_skills(name) WHERE deleted_at IS NULL;
+    "#,
+    // v10: the model and effort each screen runs with, and the universal
+    // memory every agent shares (global notes and per-project notes, with
+    // full-text search).
+    r#"
+    ALTER TABLE seats ADD COLUMN model TEXT;
+    ALTER TABLE seats ADD COLUMN effort TEXT;
+    CREATE TABLE memories (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        -- 'global', or the id of the project the note is about.
+        scope         TEXT NOT NULL,
+        kind          TEXT NOT NULL,
+        text          TEXT NOT NULL,
+        source        TEXT NOT NULL,
+        pinned        INTEGER NOT NULL DEFAULT 0,
+        -- How often it was put in a prompt, and how often it was learned.
+        uses          INTEGER NOT NULL DEFAULT 0,
+        seen          INTEGER NOT NULL DEFAULT 1,
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL,
+        last_used_at  INTEGER
+    );
+    CREATE INDEX memories_by_scope ON memories(scope, updated_at);
+    CREATE VIRTUAL TABLE memories_fts USING fts5(text, content='memories', content_rowid='id');
+    CREATE TRIGGER memories_fts_insert AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER memories_fts_delete AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER memories_fts_update AFTER UPDATE OF text ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

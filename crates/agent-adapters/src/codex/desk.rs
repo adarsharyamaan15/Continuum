@@ -50,6 +50,8 @@ pub struct DeskProfile {
     pub denied: Vec<PathBuf>,
     /// The staging folder Codex may write to (its working directory).
     pub writable: PathBuf,
+    /// The screen's model and reasoning effort.
+    pub model: continuum_core::models::ModelPick,
 }
 
 /// A TOML basic string.
@@ -126,6 +128,15 @@ pub fn exec_args(profile: &DeskProfile, prompt: &str) -> Vec<String> {
     for feature in DISABLED_FEATURES {
         args.push("--disable".into());
         args.push((*feature).into());
+    }
+    let safe = |v: &Option<String>| v.clone().filter(|v| continuum_core::models::safe_token(v));
+    if let Some(model) = safe(&profile.model.model) {
+        args.push("-m".into());
+        args.push(model);
+    }
+    if let Some(effort) = safe(&profile.model.effort) {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort={}", toml_string(&effort)));
     }
     args.push("--".into());
     args.push(prompt.into());
@@ -316,6 +327,30 @@ pub async fn run(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn exec_args_carry_the_screens_model() {
+        use continuum_core::models::ModelPick;
+        let mut p = profile();
+        p.model = ModelPick {
+            model: Some("gpt-x-codex-mini".into()),
+            effort: Some("low".into()),
+        };
+        let args = exec_args(&p, "hi");
+        let at = args.iter().position(|a| a == "-m").unwrap();
+        assert_eq!(args[at + 1], "gpt-x-codex-mini");
+        assert!(args.contains(&"model_reasoning_effort=\"low\"".to_owned()));
+        assert!(
+            at < args.iter().position(|a| a == "--").unwrap(),
+            "before the prompt"
+        );
+        p.model = ModelPick {
+            model: Some("-x".into()),
+            effort: None,
+        };
+        assert!(!exec_args(&p, "hi").contains(&"-m".to_owned()));
+    }
+
     use super::*;
 
     fn profile() -> DeskProfile {
@@ -323,6 +358,7 @@ mod tests {
             readable: vec![PathBuf::from("/Users/me/Q1 \"reports\"/it's $(x)")],
             denied: vec![PathBuf::from("/Users/me/Q1 \"reports\"/linked.txt")],
             writable: PathBuf::from("/Users/me/Library/Application Support/c/desk/t1/out"),
+            model: Default::default(),
         }
     }
 

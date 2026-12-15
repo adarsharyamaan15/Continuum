@@ -266,6 +266,7 @@ async fn run(
             "--permission-prompt-tool",
             "stdio",
         ]);
+        command.args(crate::claude::desk::model_args(&request.model));
         if let Some(id) = &session_id {
             command.args(["--resume", id]);
         }

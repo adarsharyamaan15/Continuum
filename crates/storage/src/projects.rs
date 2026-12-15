@@ -65,7 +65,7 @@ fn memory_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
 
 /// Turns free text into a safe FTS5 query: quoted words of 3+ characters,
 /// OR-ed together. Nothing the user types can inject FTS syntax.
-fn fts_query(text: &str) -> Option<String> {
+pub(crate) fn fts_query(text: &str) -> Option<String> {
     let mut words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 3)

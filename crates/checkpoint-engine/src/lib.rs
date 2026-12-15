@@ -570,6 +570,7 @@ mod tests {
                 })
                 .collect(),
             preferred_agents: vec![],
+            models: Default::default(),
         }
     }
 

@@ -20,12 +20,13 @@ continuum-context = { path = "../../../crates/context-engine" }
 continuum-core = { path = "../../../crates/core" }
 continuum-orchestrator = { path = "../../../crates/orchestrator" }
 continuum-storage = { path = "../../../crates/storage" }
+continuum-supervisor = { path = "../../../crates/process-supervisor" }
 continuum-workspace = { path = "../../../crates/workspace-manager" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "process", "io-util", "net", "rt", "macros"] }
 
 [dev-dependencies]
 tempfile = "3"

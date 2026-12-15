@@ -526,6 +526,32 @@ impl Store {
     }
 }
 
+/// Token usage reported by past desk and team runs.
+impl Store {
+    /// The last `limit` finished runs: `(agent, usage)` as each CLI reported
+    /// it (see `continuum_core::models::usage_history`).
+    pub fn run_usage(&self, limit: usize) -> Result<Vec<(String, serde_json::Value)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.agent, e.payload FROM desk_events e JOIN desk_tasks t ON t.id = e.task_id
+             WHERE e.kind = 'finished' ORDER BY e.seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (agent, payload) = row?;
+            let usage = serde_json::from_str::<serde_json::Value>(&payload)
+                .ok()
+                .and_then(|v| v.get("usage").cloned())
+                .unwrap_or(serde_json::Value::Null);
+            out.push((agent, usage));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

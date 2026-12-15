@@ -52,6 +52,34 @@ pub struct ClaudeDeskPolicy {
     pub denied: Vec<PathBuf>,
     /// The staging folder: the working folder, readable and writable.
     pub staging: PathBuf,
+    /// The screen's model and effort.
+    pub model: continuum_core::models::ModelPick,
+}
+
+/// `--model`, `--fallback-model` and `--effort` for a screen's pick (none
+/// for the default). A model not on the user's plan, or busy, falls back to
+/// the next weaker one instead of failing the run.
+pub fn model_args(pick: &continuum_core::models::ModelPick) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(m) = pick
+        .model
+        .as_deref()
+        .filter(|m| continuum_core::models::safe_token(m))
+    {
+        out.extend(["--model".to_owned(), m.to_owned()]);
+        let fallbacks = continuum_core::models::claude_fallbacks(m);
+        if !fallbacks.is_empty() {
+            out.extend(["--fallback-model".to_owned(), fallbacks.join(",")]);
+        }
+    }
+    if let Some(e) = pick
+        .effort
+        .as_deref()
+        .filter(|e| continuum_core::models::CLAUDE_EFFORTS.contains(e))
+    {
+        out.extend(["--effort".to_owned(), e.to_owned()]);
+    }
+    out
 }
 
 pub fn args() -> Vec<String> {
@@ -265,6 +293,7 @@ pub async fn run(
     let mut command = Command::new(executable);
     command
         .args(args())
+        .args(model_args(&policy.model))
         .current_dir(&policy.staging)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -420,6 +449,33 @@ pub async fn run(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn model_args_follow_the_pick() {
+        use continuum_core::models::ModelPick;
+        assert!(model_args(&ModelPick::default()).is_empty());
+        let a = model_args(&ModelPick {
+            model: Some("fable".into()),
+            effort: Some("high".into()),
+        });
+        assert_eq!(
+            a,
+            [
+                "--model",
+                "fable",
+                "--fallback-model",
+                "opus,sonnet",
+                "--effort",
+                "high"
+            ]
+        );
+        let a = model_args(&ModelPick {
+            model: Some("--x".into()),
+            effort: Some("huge".into()),
+        });
+        assert!(a.is_empty(), "unsafe values are dropped");
+    }
+
     use super::*;
 
     struct Fx {
@@ -447,6 +503,7 @@ mod tests {
             readable: vec![shared.clone()],
             denied: vec![shared.join("hard.txt")],
             staging,
+            model: Default::default(),
         };
         Fx {
             _dir: dir,

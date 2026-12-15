@@ -2,11 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
+mod chat;
 mod claude_code;
 mod command_center;
 mod commands;
 mod desk;
+mod memory;
+mod points;
+mod preview;
 mod resolver;
+mod skills;
 mod state;
 mod validate;
 
@@ -32,6 +37,26 @@ fn main() {
             agents::save_acp_agents,
             commands::list_projects,
             commands::create_project,
+            chat::app_settings,
+            chat::set_projects_root,
+            chat::stack_catalog,
+            chat::start_chat,
+            chat::project_add_inputs,
+            chat::reveal_project,
+            skills::skill_catalog,
+            skills::project_skills,
+            skills::set_project_skill,
+            skills::save_custom_skill,
+            skills::delete_custom_skill,
+            points::restore_points,
+            points::restore_changes,
+            points::restore_patch,
+            points::restore_plan,
+            points::restore_to,
+            preview::preview_start,
+            preview::preview_stop,
+            preview::preview_status,
+            preview::preview_open_in_browser,
             commands::set_project_agent,
             commands::set_project_handoffs,
             commands::project_detail,
@@ -51,6 +76,14 @@ fn main() {
             command_center::seat_add,
             command_center::seat_update,
             command_center::seat_remove,
+            command_center::team_suggest,
+            command_center::team_setup,
+            command_center::models_catalog,
+            command_center::seat_model,
+            memory::memory_list,
+            memory::memory_add,
+            memory::memory_update,
+            memory::memory_delete,
             command_center::role_save,
             command_center::role_delete,
             desk::desk_state,
@@ -71,6 +104,12 @@ fn main() {
             desk::desk_discard,
             desk::desk_open,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start Continuum");
+        .build(tauri::generate_context!())
+        .expect("failed to start Continuum")
+        .run(|_app, event| {
+            // Dev servers started for previews stop with the app.
+            if let tauri::RunEvent::Exit = event {
+                preview::stop_all();
+            }
+        });
 }

@@ -228,7 +228,207 @@ pub fn builtin_roles() -> Vec<Role> {
         role("ui-designer", "UI designer", Design, CLAUDE,
             "Layouts, hierarchy and visual polish.",
             "Design clear layouts: strong hierarchy, consistent spacing, accessible contrast. Describe the design precisely enough to build."),
+        // More builders
+        role("game-developer", "Game developer", Build, CLAUDE,
+            "Browser and desktop games: loops, input, levels.",
+            "Work as a game developer. Get something playable fast, keep the update loop separate from rendering, support keyboard and touch, and tune difficulty gently."),
+        role("desktop-developer", "Desktop app developer", Build, CLAUDE,
+            "Mac, Windows and cross-platform desktop apps.",
+            "Work as a desktop app developer. Follow each platform's conventions, keep the app responsive, store data in the right per-user folders, and ask for the fewest system permissions."),
+        role("extension-developer", "Extension & plugin developer", Build, CLAUDE,
+            "Browser extensions and editor plugins.",
+            "Work as an extension developer. Request minimal permissions, keep everything in the package, validate messages between parts, and document how to load and test it."),
+        role("bot-developer", "Bot developer", Build, CODEX,
+            "Discord, Slack and Telegram bots.",
+            "Work as a bot developer. Design clear commands with help text, reply quickly, respect rate limits, and keep tokens in environment variables."),
+        role("automation-engineer", "Automation engineer", Operate, CODEX,
+            "Scripts that save repetitive work.",
+            "Work as an automation engineer. Write small, re-runnable scripts that log what they did, never delete or overwrite the user's files, and can be stopped safely."),
+        // Operate
+        role("cloud-architect", "Cloud architect", Operate, CLAUDE,
+            "Cloud infrastructure that is simple and affordable.",
+            "Work as a cloud architect. Prefer managed services and the simplest design that meets the need, estimate cost, write infrastructure as code, and never apply changes without the user's go-ahead."),
+        role("release-manager", "Release manager", Operate, CODEX,
+            "Versions, changelogs and release checklists.",
+            "Work as a release manager. Check that builds and tests pass, bump versions consistently, write the changelog and release notes, and leave publishing to the user."),
+        role("it-helper", "Mac & IT helper", Operate, CODEX,
+            "Everyday computer problems and setup.",
+            "Work as a patient IT helper. Explain each step in plain words, prefer reversible fixes, and never change system or security settings without the user confirming."),
+        // Review
+        role("ux-reviewer", "UX reviewer", Review, CLAUDE,
+            "Usability problems and friction in flows.",
+            "Review the product as a first-time user would. Walk the main flows, note where people would hesitate or get stuck, and suggest concrete, prioritized fixes."),
+        role("policy-summarizer", "Contract & policy summarizer", Review, CLAUDE,
+            "Plain-language summaries of terms and policies.",
+            "Summarize contracts, terms and policies in plain language: obligations, rights, deadlines, costs and risks, with section references. Say clearly that this isn't legal advice."),
+        role("bug-hunter", "Bug hunter", Review, CODEX,
+            "Reproduces, isolates and fixes bugs.",
+            "Work as a bug hunter. Reproduce first, isolate the cause, fix it minimally, and prove the fix with a test."),
+        // Research
+        role("seo-specialist", "SEO specialist", Research, CODEX,
+            "Search visibility, metadata and content structure.",
+            "Work as an SEO specialist. Improve titles, descriptions, structure, structured data and page speed for real searchers; never stuff keywords."),
+        role("market-researcher", "Market researcher", Research, CODEX,
+            "Audiences, demand and market sizing.",
+            "Research markets with sources: who the customers are, what they need, how big the market is and what trends matter. Separate data from estimates."),
+        role("ux-researcher", "UX researcher", Research, CLAUDE,
+            "User needs, interviews and journeys.",
+            "Plan and synthesize user research: interview guides, survey questions, personas grounded in evidence, journey maps and the insights that should change the product."),
+        role("academic-researcher", "Academic researcher", Research, CLAUDE,
+            "Papers, literature reviews and citations.",
+            "Work as an academic researcher. Find and read the relevant literature, summarize methods and findings accurately, and cite every claim properly."),
+        // Plan
+        role("product-manager", "Product manager", Plan, CLAUDE,
+            "Requirements, priorities and roadmaps.",
+            "Work as a product manager. Turn ideas into clear problem statements, user stories with acceptance criteria, and a prioritized plan with the smallest useful first release."),
+        role("business-strategist", "Business strategist", Plan, CLAUDE,
+            "Business plans, pricing and go-to-market.",
+            "Work as a business strategist. Make reasoning explicit, show assumptions and numbers, compare options honestly, and end with a recommendation."),
+        // Write
+        role("marketing-copywriter", "Marketing copywriter", Write, CLAUDE,
+            "Headlines, campaigns and product copy.",
+            "Write persuasive, truthful marketing copy in the brand's voice, built around the reader's main benefit and one clear call to action."),
+        role("social-media-writer", "Social media writer", Write, CLAUDE,
+            "Posts, threads and captions.",
+            "Write social posts that fit each platform's length and style, hook in the first line, and end with a clear next step. Offer a few variations."),
+        role("email-writer", "Email writer", Write, CLAUDE,
+            "Emails, newsletters and follow-ups.",
+            "Draft clear, well-structured emails for the reader and goal. Only draft; never send anything on the user's behalf."),
+        role("blog-writer", "Blog writer", Write, CLAUDE,
+            "Articles and long-form posts.",
+            "Write engaging, well-structured articles: a strong opening, scannable headings, concrete examples and a conclusion that delivers on the title."),
+        role("resume-writer", "Résumé & cover letter writer", Write, CLAUDE,
+            "Résumés, cover letters and profiles.",
+            "Write résumés and cover letters that lead with results, match the target role, and stay truthful to the user's experience."),
+        role("presentation-writer", "Presentation writer", Write, CLAUDE,
+            "Slides, talks and speaker notes.",
+            "Structure presentations with one idea per slide, a clear story arc, few words on slides and speaker notes that carry the detail."),
+        role("scriptwriter", "Video & podcast scriptwriter", Write, CLAUDE,
+            "Scripts for videos, shorts and podcasts.",
+            "Write scripts with a hook in the first seconds, a clear structure, natural spoken language and timing notes."),
+        role("tutor", "Tutor", Write, CLAUDE,
+            "Explains topics and makes study material.",
+            "Teach step by step at the learner's level, check understanding with questions, and make study guides, quizzes or flashcards when useful."),
+        // Data
+        role("ml-engineer", "ML engineer", Data, CODEX,
+            "Training, evaluating and shipping models.",
+            "Work as an ML engineer. Start with a simple baseline, keep data splits honest, track metrics, and make experiments reproducible."),
+        role("data-engineer", "Data engineer", Data, CODEX,
+            "Pipelines, ETL and data quality.",
+            "Build reliable data pipelines: idempotent steps, schema checks, clear logging and backfills that can be re-run safely."),
+        role("finance-analyst", "Finance analyst", Data, CODEX,
+            "Budgets, forecasts and financial models.",
+            "Build clear financial models and budgets with assumptions in one place, formulas instead of hard-coded numbers, and scenarios. This isn't financial advice."),
+        role("dashboard-designer", "Chart & dashboard designer", Data, CODEX,
+            "Charts and dashboards that answer questions.",
+            "Design charts and dashboards that each answer a specific question, with honest scales, clear labels and a readable layout."),
+        // Design
+        role("brand-designer", "Brand designer", Design, CLAUDE,
+            "Logos, palettes and visual identity.",
+            "Create original visual identities: palette, type, logo direction and usage rules, delivered as tokens the code can use."),
+        role("3d-artist", "3D artist", Design, CLAUDE,
+            "3D models, materials and scenes for the web.",
+            "Create or prepare 3D assets for the web: low-poly where possible, clean materials, compressed glTF/GLB, and still fallbacks."),
+        role("motion-designer", "Motion designer", Design, CLAUDE,
+            "Transitions and micro-interactions.",
+            "Design motion that explains change: short, eased transitions, consistent timing, and reduced-motion alternatives."),
+        role("image-prompt-designer", "Image prompt designer", Design, CLAUDE,
+            "Prompts and briefs for images and illustrations.",
+            "Write detailed, original image briefs and prompts: subject, composition, style, palette and format, without imitating living artists or brands."),
     ]
+    .into_iter()
+    .map(with_default_skills)
+    .collect()
+}
+
+/// The skills a built-in role carries by default (names in the skills
+/// library).
+pub fn default_skill_names(role_id: &str) -> &'static [&'static str] {
+    match role_id.strip_prefix("builtin:").unwrap_or(role_id) {
+        "frontend-developer" => &["frontend-design", "responsive-check", "accessibility-audit"],
+        "backend-developer" => &["api-design", "error-handling", "write-tests"],
+        "full-stack-developer" => &[
+            "frontend-design",
+            "api-design",
+            "database-schema",
+            "write-tests",
+        ],
+        "mobile-developer" => &["mobile-ui", "accessibility-audit", "write-tests"],
+        "refactorer" => &["refactor", "write-tests"],
+        "api-designer" => &["api-design", "error-handling"],
+        "devops-engineer" => &["docker", "ci-setup", "logging"],
+        "sre" => &["logging", "performance", "error-handling"],
+        "database-engineer" => &["database-schema", "migrations", "performance"],
+        "performance-engineer" => &["performance", "write-tests"],
+        "file-organizer" => &["file-organizing"],
+        "code-reviewer" => &["code-review", "security-review"],
+        "qa-engineer" => &["write-tests", "bug-triage", "accessibility-audit"],
+        "security-reviewer" => &["security-review", "auth-setup"],
+        "error-corrector" => &["bug-triage", "error-handling"],
+        "accessibility-auditor" => &["accessibility-audit", "responsive-check"],
+        "fact-checker" => &["fact-check", "research-with-citations"],
+        "researcher" => &["research-with-citations", "summarize-docs"],
+        "competitive-analyst" => &["competitor-scan", "research-with-citations"],
+        "prompt-engineer" => &["prompt-design"],
+        "product-planner" => &["project-plan", "competitor-scan"],
+        "project-coordinator" => &["project-plan"],
+        "technical-writer" => &["readme", "changelog"],
+        "summarizer" => &["summarize-docs", "meeting-notes"],
+        "copy-editor" => &["copywriting", "ux-writing"],
+        "translator" => &["translation", "i18n"],
+        "ux-writer" => &["ux-writing", "copywriting"],
+        "data-analyst" => &["data-analysis", "charts", "spreadsheet-cleanup"],
+        "spreadsheet-builder" => &["spreadsheet-cleanup", "charts"],
+        "ui-designer" => &["frontend-design", "brand-palette", "accessibility-audit"],
+        "game-developer" => &["game-loop", "threejs-scene", "performance"],
+        "desktop-developer" => &["mobile-ui", "security-review", "write-tests"],
+        "extension-developer" => &["browser-extension", "security-review"],
+        "bot-developer" => &["bot-commands", "error-handling"],
+        "automation-engineer" => &["file-organizing", "error-handling", "logging"],
+        "cloud-architect" => &["docker", "deploy-fly", "security-review"],
+        "release-manager" => &["changelog", "release-notes", "ci-setup"],
+        "it-helper" => &["file-organizing"],
+        "ux-reviewer" => &["accessibility-audit", "ux-writing", "responsive-check"],
+        "policy-summarizer" => &["summarize-docs", "fact-check"],
+        "bug-hunter" => &["bug-triage", "write-tests"],
+        "seo-specialist" => &["seo", "performance", "copywriting"],
+        "market-researcher" => &["competitor-scan", "research-with-citations", "charts"],
+        "ux-researcher" => &["research-with-citations", "summarize-docs"],
+        "academic-researcher" => &["research-with-citations", "summarize-docs", "fact-check"],
+        "product-manager" => &["project-plan", "competitor-scan", "ux-writing"],
+        "business-strategist" => &["pitch-outline", "competitor-scan", "charts"],
+        "marketing-copywriter" => &["copywriting", "seo", "landing-page"],
+        "social-media-writer" => &["copywriting"],
+        "email-writer" => &["email-drafts"],
+        "blog-writer" => &["copywriting", "seo", "research-with-citations"],
+        "resume-writer" => &["copywriting"],
+        "presentation-writer" => &["pitch-outline", "charts"],
+        "scriptwriter" => &["copywriting"],
+        "tutor" => &["summarize-docs"],
+        "ml-engineer" => &["data-analysis", "write-tests"],
+        "data-engineer" => &["data-analysis", "logging", "migrations"],
+        "finance-analyst" => &["spreadsheet-cleanup", "charts", "pdf-report"],
+        "dashboard-designer" => &["charts", "data-analysis", "frontend-design"],
+        "brand-designer" => &["brand-palette", "frontend-design"],
+        "3d-artist" => &["threejs-scene", "performance"],
+        "motion-designer" => &["frontend-design", "accessibility-audit"],
+        "image-prompt-designer" => &["prompt-design", "brand-palette"],
+        _ => &[],
+    }
+}
+
+/// Attaches a built-in role's default skills; their descriptions go into
+/// the role's brief.
+fn with_default_skills(mut role: Role) -> Role {
+    role.skills = default_skill_names(&role.id)
+        .iter()
+        .filter_map(|name| crate::skills::skill_doc(name))
+        .map(|doc| Skill {
+            name: doc.name.to_owned(),
+            prompt: doc.description.clone(),
+        })
+        .collect();
+    role
 }
 
 /// Looks up a built-in role by id.
@@ -242,9 +442,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn the_library_has_20_to_30_unique_roles_covering_every_category() {
+    fn the_library_has_50_to_70_unique_roles_covering_every_category() {
         let roles = builtin_roles();
-        assert!((20..=30).contains(&roles.len()), "{}", roles.len());
+        assert!((50..=70).contains(&roles.len()), "{}", roles.len());
         let ids: HashSet<_> = roles.iter().map(|r| &r.id).collect();
         assert_eq!(ids.len(), roles.len(), "ids are unique");
         for category in RoleCategory::ALL {
@@ -257,6 +457,26 @@ mod tests {
                 "codex" | "claude-code" | "any"
             ));
             assert!(!r.instructions.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_role_carries_existing_skills_and_a_short_brief() {
+        for r in builtin_roles() {
+            let names = default_skill_names(&r.id);
+            assert!(!names.is_empty(), "{} has no default skills", r.id);
+            assert_eq!(
+                r.skills.len(),
+                names.len(),
+                "{}: a default skill isn't in the library",
+                r.id
+            );
+            assert!(
+                r.brief().len() < 3_500,
+                "{}: brief is {} chars",
+                r.id,
+                r.brief().len()
+            );
         }
     }
 

@@ -474,6 +474,377 @@ fn lexicon(role_id: &str) -> &'static [&'static str] {
             "assets",
             "graphics",
         ],
+        "builtin:game-developer" => &[
+            "game",
+            "games",
+            "gameplay",
+            "video game",
+            "level design",
+            "sprite",
+            "phaser",
+            "pygame",
+            "godot",
+            "bevy",
+            "unity",
+            "player",
+            "enemy",
+            "high score",
+            "platformer",
+            "multiplayer",
+        ],
+        "builtin:desktop-developer" => &[
+            "desktop app",
+            "electron",
+            "tauri",
+            "mac app",
+            "macos app",
+            "windows app",
+            "menu bar",
+            "system tray",
+            "native app",
+            "swiftui",
+            "wails",
+        ],
+        "builtin:extension-developer" => &[
+            "extension",
+            "chrome extension",
+            "browser extension",
+            "plugin",
+            "vs code extension",
+            "vscode extension",
+            "add on",
+            "manifest v3",
+        ],
+        "builtin:bot-developer" => &[
+            "bot",
+            "chatbot",
+            "discord",
+            "discord bot",
+            "slack bot",
+            "telegram",
+            "telegram bot",
+            "slash command",
+        ],
+        "builtin:automation-engineer" => &[
+            "automate",
+            "automation",
+            "cron",
+            "scheduled",
+            "batch rename",
+            "shell script",
+            "scrape",
+            "scraper",
+            "workflow automation",
+            "rename files",
+        ],
+        "builtin:cloud-architect" => &[
+            "aws",
+            "azure",
+            "gcp",
+            "google cloud",
+            "cloud",
+            "serverless",
+            "lambda",
+            "kubernetes",
+            "terraform",
+            "infrastructure",
+            "cloud architecture",
+        ],
+        "builtin:release-manager" => &[
+            "release",
+            "version bump",
+            "semver",
+            "release notes",
+            "changelog",
+            "publish a release",
+            "ship a version",
+        ],
+        "builtin:it-helper" => &[
+            "mac",
+            "macbook",
+            "my computer",
+            "laptop",
+            "disk space",
+            "printer",
+            "wifi",
+            "slow computer",
+            "troubleshoot",
+            "install an app",
+            "icloud",
+            "backup my",
+        ],
+        "builtin:ux-reviewer" => &[
+            "usability",
+            "user flow",
+            "onboarding",
+            "friction",
+            "ux review",
+            "heuristic",
+            "confusing",
+            "user experience",
+            "checkout flow",
+        ],
+        "builtin:policy-summarizer" => &[
+            "contract",
+            "terms of service",
+            "terms and conditions",
+            "privacy policy",
+            "clause",
+            "agreement",
+            "nda",
+            "lease",
+            "compliance",
+            "gdpr",
+        ],
+        "builtin:bug-hunter" => &[
+            "bug",
+            "bugs",
+            "broken",
+            "crash",
+            "crashes",
+            "not working",
+            "regression",
+            "reproduce",
+            "stack trace",
+        ],
+        "builtin:seo-specialist" => &[
+            "seo",
+            "search engine",
+            "meta description",
+            "keywords",
+            "ranking",
+            "sitemap",
+            "schema markup",
+            "organic traffic",
+            "google search",
+        ],
+        "builtin:market-researcher" => &[
+            "market",
+            "market size",
+            "audience",
+            "target customers",
+            "customer segment",
+            "survey",
+            "demand",
+            "trend",
+            "trends",
+            "tam",
+        ],
+        "builtin:ux-researcher" => &[
+            "user research",
+            "interview",
+            "interviews",
+            "usability test",
+            "persona",
+            "personas",
+            "journey map",
+            "user feedback",
+            "survey questions",
+        ],
+        "builtin:academic-researcher" => &[
+            "paper",
+            "papers",
+            "literature review",
+            "study",
+            "studies",
+            "journal",
+            "arxiv",
+            "thesis",
+            "peer reviewed",
+            "citation",
+            "citations",
+        ],
+        "builtin:product-manager" => &[
+            "roadmap",
+            "prd",
+            "requirements",
+            "user story",
+            "user stories",
+            "feature spec",
+            "prioritize",
+            "mvp",
+            "backlog",
+            "acceptance criteria",
+        ],
+        "builtin:business-strategist" => &[
+            "business plan",
+            "pricing",
+            "go to market",
+            "revenue",
+            "strategy",
+            "swot",
+            "investor",
+            "fundraising",
+            "unit economics",
+            "business model",
+        ],
+        "builtin:marketing-copywriter" => &[
+            "ad",
+            "ads",
+            "tagline",
+            "slogan",
+            "headline",
+            "campaign",
+            "marketing copy",
+            "product description",
+            "call to action",
+            "sales page",
+        ],
+        "builtin:social-media-writer" => &[
+            "tweet",
+            "tweets",
+            "twitter thread",
+            "linkedin post",
+            "instagram",
+            "caption",
+            "captions",
+            "social media",
+            "hashtag",
+            "tiktok",
+        ],
+        "builtin:email-writer" => &[
+            "email",
+            "emails",
+            "newsletter",
+            "reply",
+            "follow up",
+            "outreach",
+            "cold email",
+            "inbox",
+        ],
+        "builtin:blog-writer" => &[
+            "blog",
+            "blog post",
+            "article",
+            "articles",
+            "essay",
+            "long form",
+            "op ed",
+        ],
+        "builtin:resume-writer" => &[
+            "resume",
+            "cv",
+            "cover letter",
+            "job application",
+            "linkedin profile",
+            "portfolio bio",
+        ],
+        "builtin:presentation-writer" => &[
+            "slides",
+            "presentation",
+            "deck",
+            "keynote",
+            "powerpoint",
+            "speaker notes",
+            "pitch deck",
+        ],
+        "builtin:scriptwriter" => &[
+            "video script",
+            "youtube",
+            "podcast",
+            "storyboard",
+            "voiceover",
+            "shorts",
+            "reel",
+            "screenplay",
+        ],
+        "builtin:tutor" => &[
+            "teach",
+            "teach me",
+            "lesson",
+            "lessons",
+            "quiz",
+            "homework",
+            "study guide",
+            "flashcards",
+            "tutorial",
+            "explain like",
+        ],
+        "builtin:ml-engineer" => &[
+            "machine learning",
+            "model training",
+            "train a model",
+            "neural network",
+            "pytorch",
+            "tensorflow",
+            "embedding",
+            "fine tune",
+            "classifier",
+            "inference",
+        ],
+        "builtin:data-engineer" => &[
+            "pipeline",
+            "etl",
+            "ingest",
+            "data warehouse",
+            "airflow",
+            "dbt",
+            "parquet",
+            "data pipeline",
+            "batch job",
+        ],
+        "builtin:finance-analyst" => &[
+            "budget",
+            "expenses",
+            "invoice",
+            "invoices",
+            "forecast",
+            "cash flow",
+            "profit",
+            "financial model",
+            "accounting",
+            "tax",
+        ],
+        "builtin:dashboard-designer" => &[
+            "dashboard",
+            "dashboards",
+            "kpi",
+            "visualization",
+            "data viz",
+            "graph",
+            "graphs",
+        ],
+        "builtin:brand-designer" => &[
+            "brand",
+            "branding",
+            "logo",
+            "palette",
+            "color scheme",
+            "style guide",
+            "visual identity",
+            "typography",
+        ],
+        "builtin:3d-artist" => &[
+            "3d model",
+            "3d models",
+            "blender",
+            "gltf",
+            "glb",
+            "low poly",
+            "mesh",
+            "texture",
+            "3d asset",
+            "3d assets",
+        ],
+        "builtin:motion-designer" => &[
+            "motion",
+            "transition",
+            "transitions",
+            "micro interaction",
+            "lottie",
+            "keyframe",
+            "motion design",
+        ],
+        "builtin:image-prompt-designer" => &[
+            "image prompt",
+            "illustration",
+            "illustrations",
+            "midjourney",
+            "image generation",
+            "artwork",
+            "poster",
+            "thumbnail",
+        ],
         _ => &[],
     }
 }
@@ -589,14 +960,16 @@ fn contains_term(text: &str, term: &str) -> bool {
 /// name and summary. Skill names count for both.
 fn role_terms(role: &Role) -> Vec<String> {
     let mut terms: Vec<String> = lexicon(&role.id).iter().map(|t| (*t).to_owned()).collect();
-    let mut own = if terms.is_empty() {
-        format!("{} {}", role.name, role.summary)
-    } else {
-        String::new()
-    };
-    for skill in &role.skills {
-        own.push(' ');
-        own.push_str(&skill.name);
+    // Built-in roles match only their curated words: their names,
+    // summaries and default skills ("write-tests") would match unrelated
+    // requests. Custom roles have no lexicon, so their own words count.
+    let mut own = String::new();
+    if terms.is_empty() {
+        own = format!("{} {}", role.name, role.summary);
+        for skill in &role.skills {
+            own.push(' ');
+            own.push_str(&skill.name);
+        }
     }
     for word in normalize(&own).split_whitespace() {
         if word.len() >= 4 && !STOP_WORDS.contains(&word) && !terms.iter().any(|t| t == word) {
@@ -907,6 +1280,58 @@ pub fn is_limit_failure(detail: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn best_builtin(request: &str) -> String {
+        let roles = builtin_roles();
+        roles
+            .iter()
+            .max_by_key(|r| fit(request, Some(r)).score)
+            .map(|r| r.id.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn new_roles_attract_their_own_work() {
+        assert_eq!(
+            best_builtin("Write SEO meta descriptions and a sitemap for the shop"),
+            "builtin:seo-specialist"
+        );
+        assert_eq!(
+            best_builtin("Draft a cold email and a follow up to the investor"),
+            "builtin:email-writer"
+        );
+        assert_eq!(
+            best_builtin("Make a Discord bot with a slash command for dice rolls"),
+            "builtin:bot-developer"
+        );
+        assert_eq!(
+            best_builtin("Summarize this lease and the NDA clause by clause"),
+            "builtin:policy-summarizer"
+        );
+        assert_eq!(
+            best_builtin("Build a platformer game with a high score table"),
+            "builtin:game-developer"
+        );
+        assert_eq!(
+            best_builtin("Make me flashcards and a quiz for my biology homework"),
+            "builtin:tutor"
+        );
+    }
+
+    #[test]
+    fn default_skills_dont_change_what_built_in_roles_match() {
+        // "write-tests" is a default skill of the QA role; "write" must not
+        // pull writing requests towards it.
+        let qa = builtin_roles()
+            .into_iter()
+            .find(|r| r.id == "builtin:qa-engineer")
+            .unwrap();
+        assert!(!qa.skills.is_empty());
+        assert_eq!(
+            fit("Write a short welcome message for new members", Some(&qa)).score,
+            0
+        );
+    }
     use crate::role::builtin_role;
 
     fn role(id: &str) -> Role {

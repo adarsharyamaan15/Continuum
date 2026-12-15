@@ -62,6 +62,8 @@ pub struct CodexAdapter {
 pub struct CodexProbe {
     pub readings: Vec<UsageWindowReading>,
     pub assurance: Assurance,
+    /// The models Codex offers (empty if it didn't say).
+    pub models: Vec<continuum_core::models::ModelInfo>,
 }
 
 const PROBE_TTL: Duration = Duration::from_secs(30);
@@ -128,17 +130,23 @@ impl CodexAdapter {
                 .request("account/rateLimits/read", Value::Null)
                 .await
                 .ok();
-            Ok::<_, String>((account, limits))
+            // The model catalog (no model is run).
+            let models = rpc.request("model/list", json!({})).await.ok();
+            Ok::<_, String>((account, limits, models))
         }
         .await;
         let _ = process.terminate(TerminationPolicy::default()).await;
-        let (account, limits) = result?;
+        let (account, limits, models) = result?;
         let probe = CodexProbe {
             readings: limits
                 .as_ref()
                 .map(|l| mapping::readings(l, self.clock.now_ms()))
                 .unwrap_or_default(),
             assurance: mapping::assurance(&account, limits.as_ref()),
+            models: models
+                .as_ref()
+                .map(continuum_core::models::codex_models)
+                .unwrap_or_default(),
         };
         *cache = Some((std::time::Instant::now(), probe.clone()));
         Ok(probe)
@@ -147,6 +155,11 @@ impl CodexAdapter {
     /// Reads current usage without starting any work.
     pub async fn read_usage(&self) -> Result<Vec<UsageWindowReading>, String> {
         self.probe().await.map(|p| p.readings)
+    }
+
+    /// The models this Codex offers (its app server's `model/list`).
+    pub async fn list_models(&self) -> Result<Vec<continuum_core::models::ModelInfo>, String> {
+        self.probe().await.map(|p| p.models)
     }
 }
 
@@ -418,6 +431,7 @@ impl Session {
                     "cwd": root.to_string_lossy(),
                     "approvalPolicy": "on-request",
                     "sandbox": "workspace-write",
+                    "model": request.model.model,
                 }),
             )
             .await
@@ -482,7 +496,7 @@ impl Session {
                 .rpc
                 .request(
                     "turn/start",
-                    json!({ "threadId": thread_id, "input": [{ "type": "text", "text": prompt }] }),
+                    turn_params(&thread_id, &prompt, &request.model),
                 )
                 .await
             {
@@ -697,4 +711,18 @@ impl Session {
             }
         }
     }
+}
+
+/// `turn/start` parameters: the prompt, plus the screen's reasoning effort
+/// when one is set (Codex keeps its own default otherwise).
+fn turn_params(thread_id: &str, prompt: &str, model: &continuum_core::models::ModelPick) -> Value {
+    let mut params =
+        json!({ "threadId": thread_id, "input": [{ "type": "text", "text": prompt }] });
+    if let Some(effort) = &model.effort {
+        params["effort"] = json!(effort);
+    }
+    if let Some(m) = &model.model {
+        params["model"] = json!(m);
+    }
+    params
 }

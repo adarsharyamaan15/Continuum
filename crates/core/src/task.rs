@@ -173,6 +173,10 @@ pub struct TaskSpec {
     /// Agents to try first, in order. Empty means automatic selection.
     #[serde(default)]
     pub preferred_agents: Vec<crate::ids::AgentId>,
+    /// The model and effort to run each agent with, by agent id (from the
+    /// screen the request came from). Agents not listed use their default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, crate::models::ModelPick>,
 }
 
 impl TaskSpec {
@@ -283,6 +287,7 @@ mod tests {
             constraints: vec![],
             subtasks: vec![s.clone(), s],
             preferred_agents: vec![],
+            models: Default::default(),
         };
         assert!(spec.validate().is_err());
     }

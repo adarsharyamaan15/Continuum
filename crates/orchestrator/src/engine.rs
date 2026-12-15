@@ -567,6 +567,12 @@ impl Orchestrator {
                 context,
                 pending_subtasks: pending,
                 writer,
+                model: task
+                    .spec
+                    .models
+                    .get(agent_id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
             };
 
             // Correlates ledger records with this one execution.
@@ -1924,6 +1930,19 @@ impl Orchestrator {
                 });
             }
         }
+        // The universal memory: pinned notes, the best matches, the latest
+        // preferences and this project's decisions (its own size budget
+        // applies when the prompt is written).
+        for m in self
+            .store
+            .recall(&task.spec.objective, Some(task.project_id.as_str()), 12)?
+        {
+            notes.push(MemoryNote {
+                kind: "universal".into(),
+                title: format!("{}{}", if m.pinned { "★ " } else { "" }, m.kind),
+                body: m.text,
+            });
+        }
         Ok(notes)
     }
 
@@ -1953,6 +1972,16 @@ impl Orchestrator {
         } else {
             files.into_iter().collect::<Vec<_>>().join(", ")
         };
+        // What the agent asked Continuum to remember joins the universal
+        // memory (preferences everywhere, the rest in this project).
+        if let Some(message) = &last_message {
+            for note in continuum_core::memory::extract(message) {
+                let scope =
+                    continuum_core::memory::scope_for(&note.kind, Some(task.project_id.as_str()));
+                self.store
+                    .remember(&scope, &note.kind, &note.text, &agents.join(","))?;
+            }
+        }
         let body = format!(
             "Request: {}\nDone by: {}\nFiles changed: {}\n\nAgent's final notes:\n{}",
             task.spec.objective,

@@ -67,6 +67,7 @@ fn profile(f: &Fixture) -> DeskProfile {
         readable: vec![f.granted.clone()],
         denied,
         writable: f.staging.clone(),
+        model: Default::default(),
     }
 }
 

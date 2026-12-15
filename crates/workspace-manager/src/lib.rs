@@ -17,6 +17,7 @@
 
 mod git;
 pub mod grants;
+pub mod restore;
 mod snapshot;
 
 pub use git::GitState;

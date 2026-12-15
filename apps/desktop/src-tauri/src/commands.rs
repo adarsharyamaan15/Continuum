@@ -211,10 +211,24 @@ pub struct ProjectView {
     root: String,
     agent: String,
     allow_mixed_handoffs: bool,
+    /// The stack the project started from (`continuum_core::stack`), if any.
+    stack: Option<String>,
+    /// `running` while Continuum sets the project up, else absent.
+    setup: Option<String>,
 }
 
-fn project_view(p: &ProjectRecord) -> ProjectView {
+pub(crate) fn project_view(p: &ProjectRecord) -> ProjectView {
     ProjectView {
+        stack: p
+            .settings
+            .get("stack")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        setup: p
+            .settings
+            .get("setup")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         allow_mixed_handoffs: p.settings["security"]["allow_weaker_handoff"]
             .as_bool()
             .unwrap_or(false),
@@ -230,7 +244,7 @@ fn project_view(p: &ProjectRecord) -> ProjectView {
     }
 }
 
-fn save_snapshot(state: &AppState, project: &ProjectId, root: &Path) {
+pub(crate) fn save_snapshot(state: &AppState, project: &ProjectId, root: &Path) {
     if let Ok(snap) = snapshot(root) {
         if let Ok(value) = serde_json::to_value(&snap) {
             let _ = state.store.set_project_snapshot(project, &value);
@@ -477,6 +491,26 @@ fn spawn_run(state: &AppState, project: ProjectId, task: TaskId) -> CmdResult<()
                     let _ = store.set_project_snapshot(&project, &value);
                 }
             }
+            // A restore point after every agent turn, before the project
+            // counts as idle (so an undo can't start half-way through).
+            if let Ok(data_dir) = tauri::Manager::path(&app).app_data_dir() {
+                let label = store
+                    .task(&task)
+                    .map(|t| {
+                        let who = match t.current_agent.as_ref().map(|a| a.as_str()) {
+                            Some("claude-code") => "Claude",
+                            Some("codex") => "Codex",
+                            _ => "Agent",
+                        };
+                        format!("{who}: {}", t.spec.objective)
+                    })
+                    .unwrap_or_else(|_| "Agent turn".into());
+                let (project_id, root) = (project.to_string(), record.root.clone());
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    crate::points::record(&data_dir, &project_id, &root, &label)
+                })
+                .await;
+            }
         }
         use tauri::Manager;
         if let Some(state) = app.try_state::<AppState>() {
@@ -504,17 +538,38 @@ pub fn send_message(
     text_input: String,
     agent: String,
     role_id: Option<String>,
+    seat_id: Option<String>,
+) -> CmdResult<String> {
+    send_to_project(
+        &state,
+        &project_id,
+        &text_input,
+        &agent,
+        role_id.as_deref(),
+        seat_id.as_deref(),
+    )
+}
+
+/// Sends one message to a project's agents (the console in project mode,
+/// and the first message of a chat once its project is set up).
+pub(crate) fn send_to_project(
+    state: &AppState,
+    project_id: &str,
+    text_input: &str,
+    agent: &str,
+    role_id: Option<&str>,
+    seat_id: Option<&str>,
 ) -> CmdResult<String> {
     let request = validate::text(
         "Your request",
-        &text_input,
+        text_input,
         validate::MAX_REQUEST_CHARS,
         true,
     )?;
     // A command-center screen's role travels with the task as its first
     // constraint, so whichever agent works on it (including after a
     // handoff) gets the same brief.
-    let role_brief = match role_id.as_deref() {
+    let role_brief = match role_id {
         Some(id) => Some(
             state
                 .store
@@ -525,12 +580,12 @@ pub fn send_message(
         ),
         None => None,
     };
-    let agent = if state.acp.iter().any(|a| a.id().as_str() == agent) {
-        agent
+    let agent: String = if state.acp.iter().any(|a| a.id().as_str() == agent) {
+        agent.to_owned()
     } else {
-        validate::agent_choice(&agent)?
+        validate::agent_choice(agent)?
     };
-    let project = require_project(&state, &project_id)?.id;
+    let project = require_project(state, project_id)?.id;
     let preferred = match agent.as_str() {
         "auto" => Vec::new(),
         other => vec![AgentId::new(other)],
@@ -544,6 +599,9 @@ pub fn send_message(
                 "Work only inside the project folder.".to_owned(),
                 "Do not repeat work that is already listed as done.".to_owned(),
             ])
+            .chain(crate::preview::current_url(project_id).map(|url| {
+                format!("The app is running for preview at {url}; it reloads as you change files, so check your work there when you can.")
+            }))
             .collect(),
         subtasks: vec![Subtask {
             id: "request".into(),
@@ -554,12 +612,21 @@ pub fn send_message(
             idempotent: false,
         }],
         preferred_agents: preferred,
+        // The screen's model and effort go with the task, for the agent the
+        // screen is set up for.
+        models: seat_id
+            .and_then(|id| state.store.seat(id).ok().flatten())
+            .filter(|s| s.agent == agent)
+            .map(|s| (s.agent.clone(), s.model_pick()))
+            .filter(|(_, pick)| !pick.is_default())
+            .into_iter()
+            .collect(),
     };
     let task = state
         .orchestrator
         .submit_task(&project, &spec)
         .map_err(text)?;
-    spawn_run(&state, project, task.clone())?;
+    spawn_run(state, project, task.clone())?;
     Ok(task.to_string())
 }
 

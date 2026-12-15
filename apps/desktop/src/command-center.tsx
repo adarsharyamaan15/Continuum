@@ -1,11 +1,12 @@
 // The command center: one retro "screen" per agent seat, on a desk scene.
 // Layout, slots and animation rules: docs/design/COMMAND_CENTER.md.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   cc,
   errorText,
   type AgentStatus,
+  type ModelCatalog,
   type DeskEvent,
   type DeskTask,
   type Role,
@@ -25,10 +26,11 @@ import {
   zoneStyle,
   type SheetSpec,
 } from "./scene-manifest";
+import { effortsFor, nearestEffort } from "./workbench";
 
 export const AGENT_LABEL: Record<string, string> = { codex: "Codex", "claude-code": "Claude Code" };
 
-type ScreenState = "idle" | "routing" | "handoff" | "working" | "waiting" | "blocked" | "done" | "failed" | "offline";
+export type ScreenState = "idle" | "routing" | "handoff" | "working" | "waiting" | "blocked" | "done" | "failed" | "offline";
 
 // ------------------------------------------------------------------ sprites
 
@@ -119,11 +121,11 @@ function Placeholder({ kind }: { kind: string }) {
 
 // ------------------------------------------------------------------- screens
 
-function seatTasks(tasks: DeskTask[], seat: Seat): DeskTask[] {
+export function seatTasks(tasks: DeskTask[], seat: Seat): DeskTask[] {
   return tasks.filter((t) => t.seat_id === seat.id);
 }
 
-function screenState(task: DeskTask | undefined, agent: AgentStatus | undefined): ScreenState {
+export function screenState(task: DeskTask | undefined, agent: AgentStatus | undefined): ScreenState {
   if (agent && agent.status !== "ready" && !task) return "offline";
   if (!task) return "idle";
   switch (task.state) {
@@ -148,7 +150,7 @@ function screenState(task: DeskTask | undefined, agent: AgentStatus | undefined)
   }
 }
 
-function tickerLine(events: DeskEvent[]): string {
+export function tickerLine(events: DeskEvent[]): string {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     const p = e.payload as Record<string, unknown>;
@@ -163,7 +165,7 @@ function tickerLine(events: DeskEvent[]): string {
   return "";
 }
 
-const STATE_TEXT: Record<ScreenState, string> = {
+export const STATE_TEXT: Record<ScreenState, string> = {
   idle: "IDLE",
   routing: "ROUTING",
   handoff: "HANDOFF?",
@@ -444,16 +446,37 @@ export function SeatEditor(props: {
   }, [agent, props.seats]);
   const [label, setLabel] = useState(props.seat?.label ?? "");
   const role = props.roles.find((r) => r.id === roleId);
+  // The model and effort this screen runs with.
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
+  useEffect(() => {
+    cc.modelsCatalog()
+      .then((r) => setCatalog(r.models))
+      .catch(() => setCatalog(null));
+  }, []);
+  const [model, setModel] = useState<string>(props.seat?.model ?? "");
+  const [effort, setEffort] = useState<string>(props.seat?.effort ?? "");
+  const options = catalog ? (agent === "claude-code" ? catalog.claude : catalog.codex) : [];
+  const efforts = catalog ? effortsFor(catalog, agent, model || null) : [];
+  const chooseAgent = (next: Seat["agent"]) => {
+    setAgent(next);
+    // A model belongs to one agent; the effort carries over where it can.
+    setModel("");
+    if (catalog) setEffort(nearestEffort(effort || null, effortsFor(catalog, next, null)) ?? "");
+  };
   const save = async () => {
     try {
       const name = label.trim() || nextLabel;
+      let id: string;
       if (props.seat) {
         await cc.seatUpdate(props.seat.id, name, agent, roleId);
-        props.onSaved(props.seat.id);
+        id = props.seat.id;
       } else {
-        const seat = await cc.seatAdd(name, agent, roleId);
-        props.onSaved(seat.id);
+        id = (await cc.seatAdd(name, agent, roleId)).id;
       }
+      if (!props.seat || (props.seat.model ?? "") !== model || (props.seat.effort ?? "") !== effort || props.seat.agent !== agent) {
+        await cc.seatModel(id, model || null, effort || null);
+      }
+      props.onSaved(id);
     } catch (e) {
       props.onError(errorText(e));
     }
@@ -478,7 +501,7 @@ export function SeatEditor(props: {
         </div>
         <label className="field">
           <span className="small">Agent</span>
-          <select value={agent} onChange={(e) => setAgent(e.target.value as Seat["agent"])}>
+          <select value={agent} onChange={(e) => chooseAgent(e.target.value as Seat["agent"])}>
             <option value="claude-code">Claude Code (your Claude plan)</option>
             <option value="codex">Codex (your ChatGPT plan)</option>
           </select>
@@ -495,6 +518,46 @@ export function SeatEditor(props: {
               : ""}
           </p>
         )}
+        <div className="field-row">
+          <label className="field">
+            <span className="small">Model</span>
+            <select
+              value={model}
+              onChange={(e) => {
+                setModel(e.target.value);
+                if (catalog && effort) setEffort(nearestEffort(effort, effortsFor(catalog, agent, e.target.value || null)) ?? "");
+              }}
+            >
+              <option value="">Default{agent === "codex" && catalog?.codex.find((m) => m.is_default) ? ` (${catalog.codex.find((m) => m.is_default)?.name})` : ""}</option>
+              {options
+                .filter((o) => !(agent === "codex" && o.is_default))
+                .map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label className="field">
+            <span className="small">Effort</span>
+            <select value={effort} onChange={(e) => setEffort(e.target.value)}>
+              <option value="">Default</option>
+              {efforts.map((x) => (
+                <option key={x} value={x}>
+                  {x}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p className="tiny muted">
+          {options.find((o) => o.id === model)?.description ??
+            (agent === "claude-code"
+              ? "Default uses your Claude Code setting. Fable for the hardest problems, Opus for complex work, Sonnet for most tasks, Haiku for quick ones."
+              : "Default uses your Codex setting.")}{" "}
+          More effort and stronger models give better work and use more of your plan.
+          {agent === "codex" && catalog?.codex_note ? ` ${catalog.codex_note}` : ""}
+        </p>
         <label className="field">
           <span className="small">Screen name</span>
           <input value={label} placeholder={nextLabel} onChange={(e) => setLabel(e.target.value)} maxLength={40} />

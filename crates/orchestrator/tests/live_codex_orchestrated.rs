@@ -106,6 +106,7 @@ fn spec(request: &str, criteria: Vec<AcceptanceCriterion>) -> TaskSpec {
             idempotent: true,
         }],
         preferred_agents: vec![],
+        models: Default::default(),
     }
 }
 

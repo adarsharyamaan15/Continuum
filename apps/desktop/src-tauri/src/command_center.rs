@@ -2,9 +2,11 @@
 //! See `docs/design/COMMAND_CENTER.md`.
 
 use crate::state::AppState;
+use continuum_core::models::{self, ModelCatalog, ModelPick, UsageHistory};
 use continuum_core::role::{builtin_roles, Role, RoleCategory};
-use continuum_storage::{RoleDraft, Seat};
-use serde::Serialize;
+use continuum_core::team_builder::{self, AgentHealth, ExistingSeat, TeamSuggestion};
+use continuum_storage::{RoleDraft, Seat, MAX_SEATS};
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
 type CmdResult<T> = Result<T, String>;
@@ -171,6 +173,274 @@ pub fn role_delete(state: State<'_, AppState>, role_id: String) -> CmdResult<boo
     Ok(deleted)
 }
 
+/// What the console knows about the two agents (from the HUD's status).
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct HealthInput {
+    codex_ready: bool,
+    claude_ready: bool,
+    codex_used: f64,
+    claude_used: f64,
+}
+
+impl From<HealthInput> for AgentHealth {
+    fn from(h: HealthInput) -> Self {
+        let clamp = |p: f64| {
+            if p.is_finite() {
+                p.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+        AgentHealth {
+            codex_ready: h.codex_ready,
+            claude_ready: h.claude_ready,
+            codex_used: clamp(h.codex_used),
+            claude_used: clamp(h.claude_used),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SuggestionView {
+    /// Best result, balanced and lowest usage, in that order.
+    plans: Vec<TeamSuggestion>,
+    /// How many more screens can be added.
+    room: usize,
+    /// The models each agent offers (for the pickers).
+    models: ModelCatalog,
+    /// Tokens per run in the user's own recent runs.
+    history: UsageHistory,
+}
+
+/// How many past runs the usage history is taken from.
+const HISTORY_RUNS: usize = 40;
+
+/// The models Codex and Claude offer now. Codex's list comes from its app
+/// server (cached with its usage probe); if Codex can't be asked, its
+/// screens keep the default model and only the effort is set.
+pub async fn model_catalog(state: &AppState) -> ModelCatalog {
+    let codex =
+        tokio::time::timeout(std::time::Duration::from_secs(6), state.codex.list_models()).await;
+    let (codex, codex_note) = match codex {
+        Ok(Ok(list)) if !list.is_empty() => (list, None),
+        Ok(Ok(_)) => (
+            Vec::new(),
+            Some("Codex didn't list its models, so it keeps its default model.".to_owned()),
+        ),
+        Ok(Err(e)) => (
+            Vec::new(),
+            Some(format!(
+                "Codex's models couldn't be read ({e}), so it keeps its default model."
+            )),
+        ),
+        Err(_) => (
+            Vec::new(),
+            Some(
+                "Codex took too long to list its models, so it keeps its default model.".to_owned(),
+            ),
+        ),
+    };
+    ModelCatalog {
+        codex,
+        claude: models::claude_models(),
+        codex_note,
+    }
+}
+
+fn usage_history(state: &AppState) -> UsageHistory {
+    let runs = state.store.run_usage(HISTORY_RUNS).unwrap_or_default();
+    models::usage_history(runs.iter().map(|(a, u)| (a.as_str(), u)))
+}
+
+/// The teams Continuum suggests for a new project's first request, under
+/// three plans: which roles, on Codex or Claude, with which model and
+/// effort, reusing screens the user already has. Local: no agent does any
+/// work (Codex is only asked which models it offers).
+#[tauri::command]
+pub async fn team_suggest(
+    state: State<'_, AppState>,
+    request: String,
+    stack: Option<String>,
+    health: HealthInput,
+) -> CmdResult<SuggestionView> {
+    let request = crate::validate::text(
+        "Your request",
+        &request,
+        crate::validate::MAX_REQUEST_CHARS,
+        true,
+    )?;
+    let stack = match stack.as_deref() {
+        Some(id) => {
+            Some(continuum_core::stack::find(id).ok_or("That stack isn't in the catalog.")?)
+        }
+        None => None,
+    };
+    let catalog = model_catalog(&state).await;
+    let seats = state.store.seats().map_err(text)?;
+    let existing: Vec<ExistingSeat<'_>> = seats
+        .iter()
+        .map(|s| ExistingSeat {
+            id: &s.id,
+            agent: &s.agent,
+            role_id: s.role_id.as_deref(),
+        })
+        .collect();
+    let room = MAX_SEATS.saturating_sub(seats.len());
+    let plans = team_builder::suggest_plans(team_builder::Inputs {
+        request: &request,
+        stack,
+        seats: &existing,
+        health: health.into(),
+        room,
+        models: &catalog,
+    });
+    Ok(SuggestionView {
+        plans,
+        room,
+        history: usage_history(&state),
+        models: catalog,
+    })
+}
+
+/// The models each agent offers, and the user's usage history (for the
+/// screen editor).
+#[tauri::command]
+pub async fn models_catalog(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
+    let catalog = model_catalog(&state).await;
+    Ok(serde_json::json!({ "models": catalog, "history": usage_history(&state) }))
+}
+
+/// Sets the model and effort a screen runs with (empty for the default).
+#[tauri::command]
+pub fn seat_model(
+    state: State<'_, AppState>,
+    seat_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> CmdResult<bool> {
+    let seat = state
+        .store
+        .seat(&seat_id)
+        .map_err(text)?
+        .ok_or("That screen was removed.")?;
+    let pick = ModelPick { model, effort }.validated(&seat.agent)?;
+    let changed = state.store.set_seat_model(&seat_id, &pick).map_err(text)?;
+    notify(&state);
+    Ok(changed)
+}
+
+/// One member of a team the user accepted.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemberChoice {
+    role_id: String,
+    agent: String,
+    /// A screen the user already has; `None` adds one.
+    #[serde(default)]
+    seat_id: Option<String>,
+    /// The model and effort the plan (or the user) gave this member.
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+/// `name`, or `name 2`, `name 3`… when a screen already has that label.
+fn unique_label(name: &str, taken: &[String]) -> String {
+    let base: String = name.chars().take(36).collect();
+    let base = base.trim().to_owned();
+    if !taken.contains(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|l| !taken.contains(l))
+        .unwrap_or(base)
+}
+
+/// Adds the screens an accepted team needs and returns every member's
+/// screen, in the members' order. Checks everything before adding any.
+#[tauri::command]
+pub fn team_setup(state: State<'_, AppState>, members: Vec<MemberChoice>) -> CmdResult<Vec<Seat>> {
+    if members.is_empty() || members.len() > team_builder::MAX_MEMBERS {
+        return Err(format!(
+            "A team has one to {} members.",
+            team_builder::MAX_MEMBERS
+        ));
+    }
+    let seats = state.store.seats().map_err(text)?;
+    let new = members.iter().filter(|m| m.seat_id.is_none()).count();
+    let room = MAX_SEATS.saturating_sub(seats.len());
+    if new > room {
+        return Err(format!(
+            "There's room for {room} more screen(s) ({MAX_SEATS} at most). Remove a member or a screen."
+        ));
+    }
+    // Check everything before adding anything: each member's screen or
+    // role, agent, and model.
+    let mut plan: Vec<(Option<Seat>, String, ModelPick)> = Vec::with_capacity(members.len());
+    for m in &members {
+        let (existing, agent, name) = match &m.seat_id {
+            Some(id) => {
+                let seat = seats
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .cloned()
+                    .ok_or("A screen in this team was removed. Ask for a new suggestion.")?;
+                let agent = seat.agent.clone();
+                (Some(seat), agent, String::new())
+            }
+            None => {
+                check_agent(&m.agent)?;
+                let role = state
+                    .store
+                    .role(&m.role_id)
+                    .map_err(text)?
+                    .ok_or("That role no longer exists.")?;
+                (None, m.agent.clone(), role.name)
+            }
+        };
+        let pick = ModelPick {
+            model: m.model.clone(),
+            effort: m.effort.clone(),
+        }
+        .validated(&agent)?;
+        plan.push((existing, name, pick));
+    }
+    let mut taken: Vec<String> = seats.iter().map(|s| s.label.clone()).collect();
+    let mut out = Vec::with_capacity(members.len());
+    let mut changed = false;
+    let result = (|| -> CmdResult<()> {
+        for (m, (existing, name, pick)) in members.iter().zip(plan) {
+            let mut seat = match existing {
+                Some(seat) => seat,
+                None => {
+                    let label = unique_label(&name, &taken);
+                    taken.push(label.clone());
+                    let seat = state
+                        .store
+                        .add_seat(&label, &m.agent, Some(&m.role_id))
+                        .map_err(text)?;
+                    changed = true;
+                    seat
+                }
+            };
+            // Every member runs with the model the panel showed.
+            if seat.model_pick() != pick {
+                state.store.set_seat_model(&seat.id, &pick).map_err(text)?;
+                seat.model = pick.model.clone();
+                seat.effort = pick.effort.clone();
+                changed = true;
+            }
+            out.push(seat);
+        }
+        Ok(())
+    })();
+    if changed {
+        notify(&state);
+    }
+    result.map(|()| out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -189,6 +459,40 @@ mod tests {
             }],
             suggested_agent: "codex".into(),
         }
+    }
+
+    #[test]
+    fn new_screens_get_unique_labels() {
+        let taken = vec![
+            "Frontend developer".to_owned(),
+            "Frontend developer 2".to_owned(),
+        ];
+        assert_eq!(unique_label("UI designer", &taken), "UI designer");
+        assert_eq!(
+            unique_label("Frontend developer", &taken),
+            "Frontend developer 3"
+        );
+        let long = "A role with a really very long name that goes on";
+        assert!(unique_label(long, &[]).chars().count() <= 36);
+        assert!(
+            unique_label(long, &[unique_label(long, &[])])
+                .chars()
+                .count()
+                <= 40
+        );
+    }
+
+    #[test]
+    fn health_from_the_console_is_clamped() {
+        let h: AgentHealth = HealthInput {
+            codex_ready: true,
+            claude_ready: false,
+            codex_used: f64::NAN,
+            claude_used: 250.0,
+        }
+        .into();
+        assert_eq!((h.codex_used, h.claude_used), (0.0, 100.0));
+        assert!(h.codex_ready && !h.claude_ready);
     }
 
     #[test]
