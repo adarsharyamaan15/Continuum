@@ -9,7 +9,10 @@
 
 use crate::projects::fts_query;
 use crate::{Result, Store};
-use continuum_core::memory::{similarity, KINDS, MAX_NOTE_CHARS, SAME_NOTE};
+use continuum_core::memory::{similarity, KINDS, MAX_NOTE_CHARS, MAX_REFERENCE_CHARS, SAME_NOTE};
+use continuum_core::tokens::{
+    context_budget, relevance, select, Candidate, ChunkFeatures, ChunkKind, TokenModel,
+};
 use continuum_core::Millis;
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
@@ -74,12 +77,24 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
 }
 
 /// A note's text as stored: secrets redacted, whitespace collapsed, at most
-/// [`MAX_NOTE_CHARS`].
-fn clean(text: &str) -> String {
+/// [`MAX_NOTE_CHARS`] ([`MAX_REFERENCE_CHARS`] for imported references,
+/// which keep their line breaks).
+fn clean(text: &str, kind: &str) -> String {
     let redacted = continuum_core::redact::redact_text(text);
-    let t: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.chars().count() > MAX_NOTE_CHARS {
-        let cut: String = t.chars().take(MAX_NOTE_CHARS - 1).collect();
+    let (t, max) = if kind == "reference" {
+        let lines: Vec<String> = redacted
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        (lines.join("\n").trim().to_owned(), MAX_REFERENCE_CHARS)
+    } else {
+        (
+            redacted.split_whitespace().collect::<Vec<_>>().join(" "),
+            MAX_NOTE_CHARS,
+        )
+    };
+    if t.chars().count() > max {
+        let cut: String = t.chars().take(max - 1).collect();
         format!("{}…", cut.trim_end())
     } else {
         t
@@ -142,8 +157,8 @@ impl Store {
         text: &str,
         source: &str,
     ) -> Result<Remembered> {
-        let text = clean(text);
         let kind = kind_or_fact(kind);
+        let text = clean(text, kind);
         let now = self.now();
         if let Some(same) = self
             .search_scopes(&text, &[scope], 20)?
@@ -200,10 +215,35 @@ impl Store {
         Ok(())
     }
 
-    /// The notes for a run on `query`, best first: pinned notes, then the
-    /// best matches, then the latest preferences and the project's latest
-    /// decisions and lessons. Counts each as used.
+    /// The notes for a run on `query`, best first, counting each as used.
     pub fn recall(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let out = self.recall_candidates(query, project, limit)?;
+        self.touch_memories(&out.iter().map(|m| m.id).collect::<Vec<_>>())?;
+        Ok(out)
+    }
+
+    /// Counts notes as used in a prompt.
+    pub fn touch_memories(&self, ids: &[i64]) -> Result<()> {
+        let now = self.now();
+        let conn = self.conn()?;
+        for id in ids {
+            conn.execute(
+                "UPDATE memories SET uses = uses + 1, last_used_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Candidate notes for a run on `query`, not yet counted as used:
+    /// pinned notes, then the best matches, then the latest preferences and
+    /// the project's latest decisions and lessons.
+    pub fn recall_candidates(
         &self,
         query: &str,
         project: Option<&str>,
@@ -246,16 +286,6 @@ impl Store {
                 )?,
                 &mut out,
             );
-        }
-        let now = self.now();
-        {
-            let conn = self.conn()?;
-            for m in &out {
-                conn.execute(
-                    "UPDATE memories SET uses = uses + 1, last_used_at = ?2 WHERE id = ?1",
-                    params![m.id, now],
-                )?;
-            }
         }
         Ok(out)
     }
@@ -331,7 +361,7 @@ impl Store {
     ) -> Result<bool> {
         let n = self.conn()?.execute(
             "UPDATE memories SET kind = ?2, text = ?3, pinned = ?4, scope = ?5, updated_at = ?6 WHERE id = ?1",
-            params![id, kind_or_fact(kind), clean(text), pinned, scope, self.now()],
+            params![id, kind_or_fact(kind), clean(text, kind_or_fact(kind)), pinned, scope, self.now()],
         )?;
         Ok(n == 1)
     }
@@ -360,6 +390,86 @@ impl Store {
             None => 0,
         };
         Ok((global, here))
+    }
+}
+
+/// The notes chosen for one prompt by the token minimizer.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryContext {
+    /// The notes to include, best first.
+    pub chosen: Vec<MemoryEntry>,
+    /// Every note considered, with what the minimizer knew about it (for
+    /// learning after the run).
+    pub considered: Vec<(MemoryEntry, ChunkFeatures)>,
+    /// Characters offered and characters chosen.
+    pub offered_chars: usize,
+    pub sent_chars: usize,
+}
+
+fn features_for(m: &MemoryEntry, relevance: f64, now: Millis) -> ChunkFeatures {
+    let age_ms = now.saturating_sub(m.updated_at) as f64;
+    ChunkFeatures {
+        relevance,
+        age_days: age_ms / 86_400_000.0,
+        pinned: m.pinned,
+        kind: ChunkKind::from_memory_kind(&m.kind),
+        uses: u32::try_from(m.uses).unwrap_or(u32::MAX),
+        seen: u32::try_from(m.seen).unwrap_or(u32::MAX),
+        from_user: m.source == "you",
+    }
+}
+
+impl Store {
+    /// Chooses the notes for a prompt on `query`: up to 30 candidates
+    /// (pinned, matches, preferences, the project's decisions), scored by
+    /// the learned usefulness model and packed into the token budget for
+    /// `effort`. Chosen notes are counted as used.
+    pub fn memory_context(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        model: &TokenModel,
+        agent: &str,
+        effort: Option<&str>,
+        seed: u64,
+    ) -> Result<MemoryContext> {
+        let candidates = self.recall_candidates(query, project, 30)?;
+        let texts: Vec<&str> = candidates.iter().map(|m| m.text.as_str()).collect();
+        let rel = relevance(query, &texts);
+        let now = self.now();
+        let considered: Vec<(MemoryEntry, ChunkFeatures)> = candidates
+            .iter()
+            .zip(rel)
+            .map(|(m, r)| (m.clone(), features_for(m, r, now)))
+            .collect();
+        let pieces: Vec<Candidate> = considered
+            .iter()
+            .map(|(m, f)| Candidate {
+                id: m.id.to_string(),
+                text: m.text.clone(),
+                features: *f,
+            })
+            .collect();
+        let rate = model.estimator(agent).per_char();
+        let selection = select(
+            &pieces,
+            &model.utility,
+            |t| t.chars().count() as f64 * rate + 6.0,
+            context_budget(effort),
+            seed,
+        );
+        let chosen: Vec<MemoryEntry> = selection
+            .chosen
+            .iter()
+            .map(|i| considered[*i].0.clone())
+            .collect();
+        self.touch_memories(&chosen.iter().map(|m| m.id).collect::<Vec<_>>())?;
+        Ok(MemoryContext {
+            offered_chars: candidates.iter().map(|m| m.text.chars().count()).sum(),
+            sent_chars: chosen.iter().map(|m| m.text.chars().count()).sum(),
+            chosen,
+            considered,
+        })
     }
 }
 
@@ -490,6 +600,76 @@ mod tests {
         // Outside a project only global notes come back.
         let notes = s.recall("Three.js", None, 5).unwrap();
         assert!(notes.iter().all(|m| m.scope == "global"));
+    }
+
+    #[test]
+    fn the_minimizer_packs_the_most_useful_notes_into_the_budget() {
+        let s = store();
+        let pin = s
+            .remember(
+                "global",
+                "preference",
+                "Always use British English spelling",
+                "you",
+            )
+            .unwrap()
+            .id;
+        s.update_memory_entry(
+            pin,
+            "preference",
+            "Always use British English spelling",
+            true,
+            "global",
+        )
+        .unwrap();
+        s.remember(
+            "p1",
+            "decision",
+            "The menu prices live in data/menu.json and are in euros",
+            "codex",
+        )
+        .unwrap();
+        let words = [
+            "autumn", "winter", "spring", "summer", "harvest", "festival", "lantern", "carnival",
+            "solstice", "equinox", "parade", "market", "picnic", "regatta", "marathon", "concert",
+            "gallery", "museum",
+        ];
+        for (i, w) in words.iter().enumerate() {
+            let other = words[(i + 5) % words.len()];
+            s.remember(
+                "p1",
+                "fact",
+                &format!("The {w} menu banner used {other} artwork, with a long story about the {w} and {other} campaign history and its photographers"),
+                "codex",
+            )
+            .unwrap();
+        }
+        let model = continuum_core::tokens::TokenModel::default();
+        let ctx = s
+            .memory_context(
+                "update the menu prices",
+                Some("p1"),
+                &model,
+                "codex",
+                Some("low"),
+                1,
+            )
+            .unwrap();
+        let texts: Vec<&str> = ctx.chosen.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts[0], "Always use British English spelling");
+        assert!(texts.iter().any(|t| t.contains("menu.json")));
+        assert!(
+            ctx.sent_chars < ctx.offered_chars,
+            "{} of {}",
+            ctx.sent_chars,
+            ctx.offered_chars
+        );
+        assert!(ctx.considered.len() > ctx.chosen.len());
+        assert_eq!(
+            s.memory_entry(pin).unwrap().unwrap().uses,
+            1,
+            "chosen notes count as used"
+        );
     }
 
     #[test]

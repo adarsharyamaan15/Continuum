@@ -16,7 +16,19 @@ pub const MAX_NOTES_PER_MESSAGE: usize = 5;
 /// Notes at least this similar (shared words) are the same note.
 pub const SAME_NOTE: f64 = 0.8;
 
-pub const KINDS: &[&str] = &["preference", "decision", "fact", "lesson", "summary"];
+pub const KINDS: &[&str] = &[
+    "preference",
+    "decision",
+    "fact",
+    "lesson",
+    "summary",
+    "reference",
+];
+
+/// The longest reference note (a piece of an imported document).
+pub const MAX_REFERENCE_CHARS: usize = 1_200;
+/// The most reference notes taken from one document.
+pub const MAX_CHUNKS_PER_DOCUMENT: usize = 200;
 
 /// What a run asks Continuum to remember.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +214,176 @@ pub fn prompt_section(notes: &[Recalled], budget: usize, more_in: Option<&str>) 
     out
 }
 
+// ---------------------------------------------------------------- imports
+
+/// Splits an imported document into reference notes of at most
+/// [`MAX_REFERENCE_CHARS`], each starting with `[name › heading]` so an
+/// agent knows where it came from. Paragraphs stay together; long ones are
+/// split at line breaks, then hard-split.
+pub fn document_chunks(name: &str, text: &str) -> Vec<String> {
+    let text = crate::tokens::tidy(text);
+    let mut out: Vec<String> = Vec::new();
+    let mut heading = String::new();
+    let mut current = String::new();
+    let label = |heading: &str| {
+        if heading.is_empty() {
+            format!("[{name}] ")
+        } else {
+            format!("[{name} › {heading}] ")
+        }
+    };
+    let room = |heading: &str| {
+        MAX_REFERENCE_CHARS
+            .saturating_sub(label(heading).chars().count())
+            .max(200)
+    };
+    let push = |out: &mut Vec<String>, heading: &str, body: &str| {
+        let body = body.trim();
+        if body.chars().count() >= 40 && out.len() < MAX_CHUNKS_PER_DOCUMENT {
+            out.push(format!("{}{body}", label(heading)));
+        }
+    };
+    let paragraphs: Vec<&str> = text.split("\n\n").collect();
+    for para in paragraphs {
+        let para = para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        if let Some(h) = para.lines().next().filter(|l| l.starts_with('#')) {
+            push(&mut out, &heading, &current);
+            current.clear();
+            heading = h.trim_start_matches('#').trim().chars().take(80).collect();
+            let rest: Vec<&str> = para.lines().skip(1).collect();
+            current.push_str(&rest.join("\n"));
+            continue;
+        }
+        let limit = room(&heading);
+        if current.chars().count() + para.chars().count() + 2 > limit {
+            push(&mut out, &heading, &current);
+            current.clear();
+        }
+        if para.chars().count() > limit {
+            // A long paragraph (a table, a log, a big list): by lines,
+            // then by characters.
+            for line in para.lines() {
+                if current.chars().count() + line.chars().count() + 1 > limit {
+                    push(&mut out, &heading, &current);
+                    current.clear();
+                }
+                if line.chars().count() > limit {
+                    let chars: Vec<char> = line.chars().collect();
+                    for piece in chars.chunks(limit) {
+                        push(&mut out, &heading, &piece.iter().collect::<String>());
+                    }
+                } else {
+                    if !current.is_empty() {
+                        current.push('\n');
+                    }
+                    current.push_str(line);
+                }
+            }
+        } else {
+            if !current.is_empty() {
+                current.push_str("\n\n");
+            }
+            current.push_str(para);
+        }
+    }
+    push(&mut out, &heading, &current);
+    out
+}
+
+/// Sentences where the user says something about themselves or how they
+/// like things done ("I prefer…", "always…", "my company…"), as notes: a
+/// preference for likes and rules, a fact for who they are and what they
+/// use. At most 40, without near-duplicates.
+pub fn personal_statements(text: &str) -> Vec<Note> {
+    const PREFERENCE: &[&str] = &[
+        "i prefer",
+        "i'd prefer",
+        "i like",
+        "i love",
+        "i hate",
+        "i dislike",
+        "i don't like",
+        "i do not like",
+        "i don't want",
+        "i do not want",
+        "i want",
+        "i always",
+        "i never",
+        "please always",
+        "please never",
+        "please don't",
+        "please do not",
+        "always use",
+        "never use",
+        "don't use",
+        "do not use",
+    ];
+    const FACT: &[&str] = &[
+        "my name is",
+        "i am a",
+        "i'm a",
+        "i work",
+        "i live",
+        "i use",
+        "i'm using",
+        "i am using",
+        "my company",
+        "our company",
+        "we use",
+        "our stack",
+        "my stack",
+        "my team",
+        "our team",
+        "i'm building",
+        "i am building",
+        "my business",
+        "our product",
+        "my product",
+    ];
+    let mut out: Vec<Note> = Vec::new();
+    for raw in text.split(['.', '!', '?', '\n']) {
+        let sentence = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let len = sentence.chars().count();
+        if !(12..=300).contains(&len) {
+            continue;
+        }
+        let lower = sentence.to_lowercase();
+        let starts = |list: &[&str]| {
+            list.iter().any(|p| {
+                lower.starts_with(p)
+                    || lower.contains(&format!(", {p}"))
+                    || lower.contains(&format!(" and {p}"))
+                    || lower.contains(&format!(" but {p}"))
+            })
+        };
+        let kind = if starts(PREFERENCE) {
+            "preference"
+        } else if starts(FACT) {
+            "fact"
+        } else {
+            continue;
+        };
+        if lower.contains('?')
+            || out
+                .iter()
+                .any(|n| similarity(&n.text, &sentence) >= SAME_NOTE)
+        {
+            continue;
+        }
+        out.push(Note {
+            kind: kind.to_owned(),
+            text: sentence,
+        });
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -272,6 +454,58 @@ mod tests {
         );
         assert!(similarity("Use pnpm, not npm", "Deploy to Fly.io") < 0.2);
         assert_eq!(similarity("", "x y"), 0.0);
+    }
+
+    #[test]
+    fn documents_become_labelled_reference_chunks() {
+        let mut doc = String::from("# Brand guide\n\nOur brand voice is calm, precise and warm. We never use exclamation marks.\n\n## Colours\n\n");
+        for i in 0..60 {
+            doc.push_str(&format!("Colour {i} is used for a specific purpose in the product interface and marketing.\n\n"));
+        }
+        let chunks = document_chunks("brand.md", &doc);
+        assert!(chunks.len() > 2);
+        assert!(chunks[0].starts_with("[brand.md › Brand guide] Our brand voice is calm"));
+        assert!(chunks
+            .iter()
+            .skip(1)
+            .all(|c| c.starts_with("[brand.md › Colours] ")));
+        assert!(chunks
+            .iter()
+            .all(|c| c.chars().count() <= MAX_REFERENCE_CHARS));
+        // Huge single lines (minified code, base64) are cut, not stored whole.
+        let blob = format!("data: {}", "QUJD".repeat(3000));
+        let cut = document_chunks("blob.txt", &blob);
+        assert_eq!(cut.len(), 1);
+        assert!(cut[0].contains("chars cut"));
+        // Many lines are split into several notes.
+        let rows: String = (0..400)
+            .map(|i| format!("row {i},alpha,beta,gamma,delta\n"))
+            .collect();
+        assert!(document_chunks("data.csv", &rows).len() >= 8);
+        assert!(document_chunks("empty.md", "hi").is_empty());
+    }
+
+    #[test]
+    fn personal_statements_come_from_the_users_own_words() {
+        let chat = "Hi! I prefer TypeScript over JavaScript for anything serious. My name is Sam and I work at a small bakery. Can you help? I like short answers, and I always want dark mode. What's the weather like? We use Supabase for the backend.";
+        let notes = personal_statements(chat);
+        let texts: Vec<(&str, &str)> = notes
+            .iter()
+            .map(|n| (n.kind.as_str(), n.text.as_str()))
+            .collect();
+        assert!(texts.contains(&(
+            "preference",
+            "I prefer TypeScript over JavaScript for anything serious"
+        )));
+        assert!(texts.contains(&("fact", "My name is Sam and I work at a small bakery")));
+        assert!(texts.contains(&(
+            "preference",
+            "I like short answers, and I always want dark mode"
+        )));
+        assert!(texts.contains(&("fact", "We use Supabase for the backend")));
+        assert!(!texts
+            .iter()
+            .any(|(_, t)| t.contains("weather") || t.contains("help")));
     }
 
     #[test]

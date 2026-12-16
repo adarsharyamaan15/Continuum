@@ -333,6 +333,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Desk tasks changed at or after `since` (for watchers that only need
+    /// recent work).
+    pub fn desk_tasks_updated_since(&self, since: i64) -> Result<Vec<DeskTask>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM desk_tasks WHERE updated_at >= ?1 ORDER BY created_at, rowid"
+        ))?;
+        let rows = stmt.query_map(params![since], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Moves a task to `state` unless it has already finished. Returns
     /// whether it changed: a task that was cancelled stays cancelled even if
     /// its process reports completion afterwards.
@@ -561,6 +572,29 @@ mod tests {
 
     fn store() -> Store {
         Store::open_in_memory(Arc::new(ManualClock::new(1_000))).unwrap()
+    }
+
+    #[test]
+    fn recent_tasks_only() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let s = Store::open_in_memory(clock.clone()).unwrap();
+        let old = s
+            .create_desk_task("old", "codex", "routing", &[], None)
+            .unwrap();
+        clock.set(50_000);
+        let new = s
+            .create_desk_task("new", "codex", "routing", &[], None)
+            .unwrap();
+        let recent: Vec<String> = s
+            .desk_tasks_updated_since(10_000)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(recent, vec![new.id.clone()]);
+        // Changing the old one brings it back into view.
+        s.set_desk_state(&old.id, "running", None).unwrap();
+        assert_eq!(s.desk_tasks_updated_since(10_000).unwrap().len(), 2);
     }
 
     #[test]

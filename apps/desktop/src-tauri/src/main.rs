@@ -10,6 +10,7 @@ mod desk;
 mod memory;
 mod points;
 mod preview;
+mod remote;
 mod resolver;
 mod skills;
 mod state;
@@ -28,7 +29,10 @@ fn main() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let state = state::AppState::open(app.handle().clone(), &data_dir)?;
+            let remote = state.remote.clone();
             app.manage(state);
+            // Telegram reconnects by itself if it was set up.
+            tauri::async_runtime::spawn(async move { remote.resume().await });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -84,6 +88,14 @@ fn main() {
             memory::memory_add,
             memory::memory_update,
             memory::memory_delete,
+            memory::memory_import,
+            memory::token_stats,
+            remote::remote_status,
+            remote::remote_connect,
+            remote::remote_new_code,
+            remote::remote_options,
+            remote::remote_disconnect,
+            remote::remote_open,
             command_center::role_save,
             command_center::role_delete,
             desk::desk_state,

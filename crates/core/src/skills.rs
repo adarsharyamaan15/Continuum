@@ -6,8 +6,61 @@
 //! and `.claude/skills/` (read by Claude Code), and built-in roles carry a
 //! few by default (their descriptions go into the role's brief for desk and
 //! team steps).
+//!
+//! A skill can be written for one agent: Claude-only skills use Claude
+//! Code's tools (subagents, task lists, hooks) and go only to
+//! `.claude/skills/`; Codex-only skills use Codex's (patches, terminal
+//! loops, reviews) and go only to `.agents/skills/`. Each agent lists the
+//! skills it has within a small part of its context, so a project gets only
+//! the skills that fit it ([`MAX_PER_AGENT`] at most).
 
 use std::sync::OnceLock;
+
+/// Which agents a skill is written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Both,
+    /// Claude Code only (`.claude/skills/`).
+    Claude,
+    /// Codex only (`.agents/skills/`).
+    Codex,
+}
+
+impl Target {
+    pub fn label(self) -> &'static str {
+        match self {
+            Target::Both => "both",
+            Target::Claude => "claude",
+            Target::Codex => "codex",
+        }
+    }
+
+    /// Whether `agent` (`codex` or `claude-code`) gets the skill.
+    pub fn includes(self, agent: &str) -> bool {
+        match self {
+            Target::Both => true,
+            Target::Claude => agent == "claude-code",
+            Target::Codex => agent == "codex",
+        }
+    }
+}
+
+/// The most skills written for one agent in a project: each agent keeps a
+/// list of its skills in context, so more would crowd out the work.
+pub const MAX_PER_AGENT: usize = 24;
+
+/// Skills every project gets for each agent: how that agent works best.
+pub fn agent_defaults(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude-code" => &["final-self-review", "long-horizon-execution"],
+        "codex" => &[
+            "precise-patch-edits",
+            "test-first-bugfix",
+            "bugs-first-code-review",
+        ],
+        _ => &[],
+    }
+}
 
 /// One built-in skill.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,19 +71,24 @@ pub struct SkillDoc {
     pub description: String,
     /// The whole `SKILL.md`, frontmatter included.
     pub body: &'static str,
+    pub target: Target,
 }
 
 macro_rules! skill {
     ($name:literal, $category:literal) => {
+        skill!($name, $category, Both)
+    };
+    ($name:literal, $category:literal, $target:ident) => {
         (
             $name,
             $category,
+            Target::$target,
             include_str!(concat!("../skills/", $name, "/SKILL.md")),
         )
     };
 }
 
-static LIBRARY: &[(&str, &str, &str)] = &[
+static LIBRARY: &[(&str, &str, Target, &str)] = &[
     skill!("api-design", "build"),
     skill!("database-schema", "build"),
     skill!("migrations", "build"),
@@ -83,6 +141,118 @@ static LIBRARY: &[(&str, &str, &str)] = &[
     skill!("mobile-ui", "design"),
     skill!("brand-palette", "design"),
     skill!("landing-page", "design"),
+    skill!("design-references", "design"),
+    skill!("award-winning-web", "design"),
+    skill!("design-system-tokens", "design"),
+    skill!("typography-system", "design"),
+    skill!("color-system-oklch", "design"),
+    skill!("layout-composition", "design"),
+    skill!("hero-and-first-screen", "design"),
+    skill!("motion-design-principles", "design"),
+    skill!("gsap-scroll-animations", "design"),
+    skill!("motion-react-animations", "design"),
+    skill!("css-scroll-driven-animations", "design"),
+    skill!("view-transitions", "design"),
+    skill!("text-animation", "design"),
+    skill!("micro-interactions", "design"),
+    skill!("webgl-shader-effects", "design"),
+    skill!("react-three-fiber-scenes", "design"),
+    skill!("svg-and-vector-animation", "design"),
+    skill!("scroll-storytelling", "design"),
+    skill!("animation-performance", "design"),
+    skill!("tailwind-design-craft", "design"),
+    skill!("component-library-shadcn", "design"),
+    skill!("design-critique", "review"),
+    skill!("figma-to-code", "design"),
+    skill!("dashboard-design", "design"),
+    skill!("brand-identity", "design"),
+    skill!("loading-and-empty-states", "design"),
+    skill!("creative-coding-canvas", "design"),
+    skill!("email-design", "design"),
+    skill!("parallel-subagent-research", "research", Claude),
+    skill!("long-horizon-execution", "plan", Claude),
+    skill!("architecture-design-doc", "plan", Claude),
+    skill!("codebase-deep-map", "research", Claude),
+    skill!("frontend-art-direction", "design", Claude),
+    skill!("long-form-writing", "write", Claude),
+    skill!("careful-large-refactor", "build", Claude),
+    skill!("spec-driven-development", "plan", Claude),
+    skill!("agent-workflow-design", "plan", Claude),
+    skill!("hooks-and-automation", "operate", Claude),
+    skill!("document-craft", "write", Claude),
+    skill!("final-self-review", "review", Claude),
+    skill!("product-thinking", "plan", Claude),
+    skill!("teaching-and-explaining", "write", Claude),
+    skill!("precise-patch-edits", "build", Codex),
+    skill!("terminal-debug-loop", "review", Codex),
+    skill!("test-first-bugfix", "review", Codex),
+    skill!("bugs-first-code-review", "review", Codex),
+    skill!("ci-failure-triage", "operate", Codex),
+    skill!("type-error-sweep", "build", Codex),
+    skill!("codemods-at-scale", "build", Codex),
+    skill!("performance-profiling", "review", Codex),
+    skill!("sql-query-tuning", "data", Codex),
+    skill!("log-forensics", "data", Codex),
+    skill!("shell-script-safety", "operate", Codex),
+    skill!("dependency-audit", "review", Codex),
+    skill!("flaky-test-hunter", "review", Codex),
+    skill!("api-client-from-openapi", "build", Codex),
+    skill!("data-scripts", "data", Codex),
+    skill!("git-history-forensics", "research", Codex),
+    skill!("dev-environment-repro", "operate", Codex),
+    skill!("visual-qa-loop", "review"),
+    skill!("e2e-playwright-tests", "review"),
+    skill!("react-performance", "build"),
+    skill!("nextjs-app-router", "build"),
+    skill!("state-management", "build"),
+    skill!("forms-and-validation", "build"),
+    skill!("web-vitals-optimization", "review"),
+    skill!("pwa-offline", "build"),
+    skill!("graphql-api", "build"),
+    skill!("realtime-websockets", "build"),
+    skill!("background-jobs-queues", "build"),
+    skill!("caching-strategy", "build"),
+    skill!("rate-limiting-and-abuse", "build"),
+    skill!("file-uploads-storage", "build"),
+    skill!("search-indexing", "build"),
+    skill!("webhooks-integration", "build"),
+    skill!("feature-flags", "build"),
+    skill!("observability-setup", "operate"),
+    skill!("rag-pipeline", "data"),
+    skill!("llm-evals", "review"),
+    skill!("mcp-server-builder", "build"),
+    skill!("expo-react-native", "build"),
+    skill!("swiftui-app", "build"),
+    skill!("flutter-app", "build"),
+    skill!("app-store-release", "operate"),
+    skill!("kubernetes-deploy", "operate"),
+    skill!("terraform-infra", "operate"),
+    skill!("secrets-management", "operate"),
+    skill!("backups-and-restore", "operate"),
+    skill!("threat-modeling", "review"),
+    skill!("game-feel-and-juice", "design"),
+    skill!("api-docs-writing", "write"),
+    skill!("tutorial-writing", "write"),
+    skill!("runbook-writing", "operate"),
+    skill!("user-research-synthesis", "research"),
+    skill!("pricing-page", "design"),
+    skill!("onboarding-flow", "design"),
+    skill!("growth-experiments", "plan"),
+    skill!("ab-test-analysis", "data"),
+    skill!("seo-content-strategy", "write"),
+    skill!("social-media-posts", "write"),
+    skill!("newsletter-writing", "write"),
+    skill!("investor-update", "write"),
+    skill!("plain-language-summaries", "write"),
+    skill!("product-analytics-metrics", "data"),
+    skill!("forecasting-basics", "data"),
+    skill!("okr-planning", "plan"),
+    skill!("customer-support-replies", "write"),
+    skill!("case-study-writing", "write"),
+    skill!("presentation-design", "design"),
+    skill!("video-script-writing", "write"),
+    skill!("multiplayer-netcode", "build"),
+    skill!("level-design", "design"),
 ];
 
 /// Reads `name` and `description` from a `SKILL.md`'s frontmatter.
@@ -110,11 +280,12 @@ pub fn builtin_skills() -> &'static [SkillDoc] {
     PARSED.get_or_init(|| {
         LIBRARY
             .iter()
-            .map(|(name, category, body)| SkillDoc {
+            .map(|(name, category, target, body)| SkillDoc {
                 name,
                 category,
                 description: frontmatter(body).map(|(_, d)| d).unwrap_or_default(),
                 body,
+                target: *target,
             })
             .collect()
     })
@@ -133,7 +304,7 @@ mod tests {
     #[test]
     fn every_skill_follows_the_agent_skills_format() {
         let skills = builtin_skills();
-        assert!(skills.len() >= 50, "{}", skills.len());
+        assert!(skills.len() >= 160, "{}", skills.len());
         let mut names = HashSet::new();
         for s in skills {
             let (name, description) =
@@ -150,6 +321,11 @@ mod tests {
                 !description.is_empty() && description.len() <= 1024,
                 "{name}"
             );
+            // Reserved by Anthropic's skill rules.
+            assert!(
+                !name.contains("claude") && !name.contains("anthropic"),
+                "{name}"
+            );
             assert!(
                 s.body.lines().count() >= 10,
                 "{name} is too short to be a playbook"
@@ -160,6 +336,27 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn each_agent_has_its_own_skills_and_defaults_that_exist() {
+        let claude = builtin_skills()
+            .iter()
+            .filter(|s| s.target == Target::Claude)
+            .count();
+        let codex = builtin_skills()
+            .iter()
+            .filter(|s| s.target == Target::Codex)
+            .count();
+        assert!(claude >= 10 && codex >= 10, "{claude} / {codex}");
+        for agent in ["claude-code", "codex"] {
+            for name in agent_defaults(agent) {
+                let doc = skill_doc(name).unwrap_or_else(|| panic!("{name}"));
+                assert!(doc.target.includes(agent), "{name} isn't for {agent}");
+            }
+        }
+        assert!(Target::Claude.includes("claude-code") && !Target::Claude.includes("codex"));
+        assert!(Target::Both.includes("codex"));
     }
 
     #[test]

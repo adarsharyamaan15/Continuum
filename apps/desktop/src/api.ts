@@ -382,7 +382,46 @@ export interface MemoryView {
   max: number;
 }
 
+export interface ImportReport {
+  files: number;
+  added: number;
+  merged: number;
+  conversations: number;
+  skipped: string[];
+}
+
+export interface TokenStats {
+  stats: { prompts: number; chars_offered: number; chars_sent: number; tokens_saved: number };
+  codex: { runs: number; chars_per_token: number };
+  claude: { runs: number; chars_per_token: number };
+  notes_judged: number;
+  notes_used: number;
+}
+
+export interface RemoteView {
+  connected: boolean;
+  bot: string | null;
+  paired: string | null;
+  code: string | null;
+  code_expires_at: number | null;
+  polling: boolean;
+  notify: boolean;
+  allow_approvals: boolean;
+  last_error: string | null;
+}
+
+export const remote = {
+  status: () => invoke<RemoteView>("remote_status"),
+  connect: (token: string) => invoke<RemoteView>("remote_connect", { token }),
+  newCode: () => invoke<RemoteView>("remote_new_code"),
+  options: (notify: boolean, allowApprovals: boolean) => invoke<RemoteView>("remote_options", { notify, allowApprovals }),
+  disconnect: () => invoke<RemoteView>("remote_disconnect"),
+  open: (target: "bot" | "botfather") => invoke<void>("remote_open", { target }),
+};
+
 export const memory = {
+  importPaths: (paths: string[], scope: string) => invoke<ImportReport>("memory_import", { paths, scope }),
+  tokenStats: () => invoke<TokenStats>("token_stats"),
   list: (query: string | null, scope: string | null, projectId: string | null) =>
     invoke<MemoryView>("memory_list", { query, scope, projectId }),
   add: (textInput: string, kind: string, scope: string) => invoke<MemoryEntry>("memory_add", { textInput, kind, scope }),
@@ -461,6 +500,8 @@ export interface ChatStart {
   team: boolean;
   seat_id: string | null;
   inputs: string[];
+  /** Roles of every member of the starting team (their skills are installed). */
+  roles?: string[];
 }
 
 export interface AppSettings {
@@ -482,6 +523,8 @@ export interface SkillInfo {
   description: string;
   category: string;
   builtin: boolean;
+  /** Which agents get it: both, Claude Code only or Codex only. */
+  target?: "both" | "claude" | "codex";
   id: string | null;
 }
 

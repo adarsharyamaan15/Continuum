@@ -373,7 +373,7 @@ static STACKS: &[Stack] = &[
             ("script.js", "console.log(\"{title} is running\");\n"),
         ],
         notes: "No build step: open index.html, or use Continuum's PREVIEW. Keep it dependency-free unless the user asks otherwise.",
-        skills: &["frontend-design", "responsive-check", "accessibility-audit", "seo"],
+        skills: &["frontend-design", "responsive-check", "accessibility-audit", "seo", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -403,7 +403,7 @@ static STACKS: &[Stack] = &[
         ],
         conventions: npm(3000),
         notes: "App Router under src/app (or app/). Use server components by default and client components only for interactivity.",
-        skills: &["frontend-design", "seo", "accessibility-audit", "performance"],
+        skills: &["frontend-design", "seo", "accessibility-audit", "performance", "nextjs-app-router", "design-references", "motion-react-animations", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -422,7 +422,7 @@ static STACKS: &[Stack] = &[
             ("src/main.jsx", "import { createRoot } from \"react-dom/client\";\n\nfunction App() {\n  return <h1>{title}</h1>;\n}\n\ncreateRoot(document.getElementById(\"root\")).render(<App />);\n"),
         ],
         conventions: npm(5173),
-        skills: &["frontend-design", "responsive-check", "accessibility-audit", "write-tests"],
+        skills: &["frontend-design", "responsive-check", "accessibility-audit", "write-tests", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -442,7 +442,7 @@ static STACKS: &[Stack] = &[
             ("src/App.vue", "<template>\n  <h1>{title}</h1>\n</template>\n"),
         ],
         conventions: npm(5173),
-        skills: &["frontend-design", "responsive-check", "accessibility-audit"],
+        skills: &["frontend-design", "responsive-check", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -459,7 +459,7 @@ static STACKS: &[Stack] = &[
             ("app.vue", "<template>\n  <h1>{title}</h1>\n</template>\n"),
         ],
         conventions: npm(3000),
-        skills: &["frontend-design", "seo", "accessibility-audit"],
+        skills: &["frontend-design", "seo", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -479,7 +479,7 @@ static STACKS: &[Stack] = &[
             ("src/routes/+page.svelte", "<h1>{title}</h1>\n"),
         ],
         conventions: npm(5173),
-        skills: &["frontend-design", "seo", "accessibility-audit"],
+        skills: &["frontend-design", "seo", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -492,7 +492,7 @@ static STACKS: &[Stack] = &[
         starter: &[README, GITIGNORE_NODE, ("package.json", "{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" },\n  \"devDependencies\": { \"svelte\": \"latest\", \"vite\": \"latest\", \"@sveltejs/vite-plugin-svelte\": \"latest\" }\n}\n")],
         conventions: npm(5173),
         notes: "If only package.json exists, finish the Vite + Svelte setup (vite.config.js, index.html, src/main.js, src/App.svelte).",
-        skills: &["frontend-design", "responsive-check"],
+        skills: &["frontend-design", "responsive-check", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -509,7 +509,7 @@ static STACKS: &[Stack] = &[
             ("src/pages/index.astro", "---\nconst title = \"{title}\";\n---\n<html lang=\"en\">\n  <head><meta charset=\"utf-8\" /><title>{title}</title></head>\n  <body><h1>{title}</h1></body>\n</html>\n"),
         ],
         conventions: npm(4321),
-        skills: &["frontend-design", "seo", "performance", "copywriting"],
+        skills: &["frontend-design", "seo", "performance", "copywriting", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -522,7 +522,7 @@ static STACKS: &[Stack] = &[
         starter: &[README, GITIGNORE_NODE],
         conventions: npm(5173),
         notes: "If only the README exists, set the project up with `npx create-react-router@latest .` first.",
-        skills: &["frontend-design", "api-design", "accessibility-audit"],
+        skills: &["frontend-design", "api-design", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -541,7 +541,7 @@ static STACKS: &[Stack] = &[
             port: Some(4200),
         },
         notes: "If only the README exists, set the project up with the Angular CLI first (`npx @angular/cli new`).",
-        skills: &["frontend-design", "write-tests", "accessibility-audit"],
+        skills: &["frontend-design", "write-tests", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -553,7 +553,7 @@ static STACKS: &[Stack] = &[
         scaffold: cmd("npx", &["--yes", "create-vite@latest", ".", "--template", "solid-ts"]),
         starter: &[README, GITIGNORE_NODE, ("package.json", "{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" },\n  \"dependencies\": { \"solid-js\": \"latest\" },\n  \"devDependencies\": { \"vite\": \"latest\", \"vite-plugin-solid\": \"latest\" }\n}\n")],
         conventions: npm(5173),
-        skills: &["frontend-design"],
+        skills: &["frontend-design", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -566,7 +566,7 @@ static STACKS: &[Stack] = &[
         starter: &[README, GITIGNORE_NODE],
         conventions: npm(5173),
         notes: "If only the README exists, set the project up with `npm create vite@latest . -- --template qwik-ts` first.",
-        skills: &["frontend-design", "performance"],
+        skills: &["frontend-design", "performance", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -578,7 +578,7 @@ static STACKS: &[Stack] = &[
         scaffold: cmd("npx", &["--yes", "create-vite@latest", ".", "--template", "preact-ts"]),
         starter: &[README, GITIGNORE_NODE, ("package.json", "{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" },\n  \"dependencies\": { \"preact\": \"latest\" },\n  \"devDependencies\": { \"vite\": \"latest\", \"@preact/preset-vite\": \"latest\" }\n}\n")],
         conventions: npm(5173),
-        skills: &["frontend-design"],
+        skills: &["frontend-design", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -590,7 +590,7 @@ static STACKS: &[Stack] = &[
         scaffold: cmd("npx", &["--yes", "create-vite@latest", ".", "--template", "lit-ts"]),
         starter: &[README, GITIGNORE_NODE, ("package.json", "{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" },\n  \"dependencies\": { \"lit\": \"latest\" },\n  \"devDependencies\": { \"vite\": \"latest\" }\n}\n")],
         conventions: npm(5173),
-        skills: &["frontend-design", "accessibility-audit"],
+        skills: &["frontend-design", "accessibility-audit", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -608,7 +608,7 @@ static STACKS: &[Stack] = &[
             ("src/main.js", "document.querySelector(\"#app\").innerHTML = \"<h1>{title}</h1>\";\n"),
         ],
         conventions: npm(5173),
-        skills: &["frontend-design", "responsive-check"],
+        skills: &["frontend-design", "responsive-check", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -624,7 +624,7 @@ static STACKS: &[Stack] = &[
             ("index.md", "# {title}\n\nWelcome.\n"),
         ],
         conventions: npm(8080),
-        skills: &["frontend-design", "seo", "copywriting"],
+        skills: &["frontend-design", "seo", "copywriting", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -642,7 +642,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(1313),
         },
-        skills: &["seo", "copywriting"],
+        skills: &["seo", "copywriting", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -660,7 +660,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(4000),
         },
-        skills: &["seo", "copywriting"],
+        skills: &["seo", "copywriting", "design-references", "award-winning-web", "motion-design-principles", "web-vitals-optimization", "visual-qa-loop", "frontend-art-direction"],
         ..BASE
     },
     Stack {
@@ -679,7 +679,7 @@ static STACKS: &[Stack] = &[
             port: Some(3000),
         },
         notes: "If only the README exists, set the site up with `npx create-docusaurus@latest` first.",
-        skills: &["readme", "copywriting", "seo"],
+        skills: &["readme", "copywriting", "seo", "api-docs-writing", "tutorial-writing"],
         ..BASE
     },
     Stack {
@@ -695,7 +695,7 @@ static STACKS: &[Stack] = &[
             ("docs/index.md", "# {title}\n\nWelcome to the docs.\n"),
         ],
         conventions: npm(5173),
-        skills: &["readme", "copywriting"],
+        skills: &["readme", "copywriting", "api-docs-writing", "tutorial-writing"],
         ..BASE
     },
     Stack {
@@ -713,7 +713,7 @@ static STACKS: &[Stack] = &[
         ],
         conventions: npm(5173),
         notes: "Respect reduced motion, provide a still fallback when WebGL is unavailable, and keep models small.",
-        skills: &["threejs-scene", "frontend-design", "performance"],
+        skills: &["threejs-scene", "frontend-design", "performance", "react-three-fiber-scenes", "webgl-shader-effects", "gsap-scroll-animations", "award-winning-web", "animation-performance", "frontend-art-direction"],
         ..BASE
     },
     // ----------------------------------------------------------- backend
@@ -730,7 +730,7 @@ static STACKS: &[Stack] = &[
             ("index.js", "import express from \"express\";\n\nconst app = express();\napp.use(express.json());\napp.get(\"/\", (_req, res) => res.json({ name: \"{title}\", ok: true }));\n\nconst port = process.env.PORT ?? 3000;\napp.listen(port, () => console.log(`Listening on http://localhost:${port}`));\n"),
         ],
         conventions: npm(3000),
-        skills: &["api-design", "error-handling", "security-review", "write-tests"],
+        skills: &["api-design", "error-handling", "security-review", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -746,7 +746,7 @@ static STACKS: &[Stack] = &[
             ("server.js", "import Fastify from \"fastify\";\n\nconst app = Fastify({ logger: true });\napp.get(\"/\", async () => ({ name: \"{title}\", ok: true }));\napp.listen({ port: Number(process.env.PORT ?? 3000) });\n"),
         ],
         conventions: npm(3000),
-        skills: &["api-design", "error-handling", "logging", "write-tests"],
+        skills: &["api-design", "error-handling", "logging", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -765,7 +765,7 @@ static STACKS: &[Stack] = &[
             port: Some(3000),
         },
         notes: "If only the README exists, set the project up with the Nest CLI first (`npx @nestjs/cli new`).",
-        skills: &["api-design", "database-schema", "write-tests", "security-review"],
+        skills: &["api-design", "database-schema", "write-tests", "security-review", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -782,7 +782,7 @@ static STACKS: &[Stack] = &[
             ("index.js", "import { serve } from \"@hono/node-server\";\nimport { Hono } from \"hono\";\n\nconst app = new Hono();\napp.get(\"/\", (c) => c.json({ name: \"{title}\", ok: true }));\nserve({ fetch: app.fetch, port: 3000 });\n"),
         ],
         conventions: npm(3000),
-        skills: &["api-design", "error-handling"],
+        skills: &["api-design", "error-handling", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -798,7 +798,7 @@ static STACKS: &[Stack] = &[
             ("index.js", "import Koa from \"koa\";\n\nconst app = new Koa();\napp.use((ctx) => {\n  ctx.body = { name: \"{title}\", ok: true };\n});\napp.listen(3000);\n"),
         ],
         conventions: npm(3000),
-        skills: &["api-design"],
+        skills: &["api-design", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -816,7 +816,7 @@ static STACKS: &[Stack] = &[
             test: Some("deno test"),
             port: Some(8000),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -834,7 +834,7 @@ static STACKS: &[Stack] = &[
             test: Some("bun test"),
             port: Some(3000),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -856,7 +856,7 @@ static STACKS: &[Stack] = &[
             test: Some(".venv/bin/pytest"),
             port: Some(8000),
         },
-        skills: &["api-design", "database-schema", "write-tests", "security-review"],
+        skills: &["api-design", "database-schema", "write-tests", "security-review", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -874,7 +874,7 @@ static STACKS: &[Stack] = &[
             port: Some(8000),
         },
         notes: "If manage.py doesn't exist yet, create the project with `.venv/bin/django-admin startproject {pkg} .` after installing requirements.",
-        skills: &["database-schema", "auth-setup", "write-tests", "security-review"],
+        skills: &["database-schema", "auth-setup", "write-tests", "security-review", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -896,7 +896,7 @@ static STACKS: &[Stack] = &[
             test: Some(".venv/bin/pytest"),
             port: Some(5000),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -915,7 +915,7 @@ static STACKS: &[Stack] = &[
             port: Some(3000),
         },
         notes: "If only the README exists, Rails isn't installed: install Ruby and run `gem install rails`, then `rails new .`.",
-        skills: &["database-schema", "write-tests", "security-review"],
+        skills: &["database-schema", "write-tests", "security-review", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -934,7 +934,7 @@ static STACKS: &[Stack] = &[
             port: Some(8000),
         },
         notes: "If only the README exists, install PHP and Composer, then run `composer create-project laravel/laravel .`.",
-        skills: &["database-schema", "auth-setup", "write-tests"],
+        skills: &["database-schema", "auth-setup", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -956,7 +956,7 @@ static STACKS: &[Stack] = &[
             test: Some("mvn test"),
             port: Some(8080),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -975,7 +975,7 @@ static STACKS: &[Stack] = &[
             port: Some(5000),
         },
         notes: "If only the README exists, install the .NET SDK and run `dotnet new webapi`.",
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -996,7 +996,7 @@ static STACKS: &[Stack] = &[
             test: Some("go test ./..."),
             port: Some(8080),
         },
-        skills: &["api-design", "error-handling", "write-tests"],
+        skills: &["api-design", "error-handling", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1017,7 +1017,7 @@ static STACKS: &[Stack] = &[
             test: Some("go test ./..."),
             port: Some(8080),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1038,7 +1038,7 @@ static STACKS: &[Stack] = &[
             test: Some("go test ./..."),
             port: Some(8080),
         },
-        skills: &["api-design"],
+        skills: &["api-design", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1059,7 +1059,7 @@ static STACKS: &[Stack] = &[
             test: Some("go test ./..."),
             port: Some(3000),
         },
-        skills: &["api-design"],
+        skills: &["api-design", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1081,7 +1081,7 @@ static STACKS: &[Stack] = &[
             test: Some("cargo test"),
             port: Some(3000),
         },
-        skills: &["api-design", "error-handling", "write-tests"],
+        skills: &["api-design", "error-handling", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1103,7 +1103,7 @@ static STACKS: &[Stack] = &[
             test: Some("cargo test"),
             port: Some(8080),
         },
-        skills: &["api-design", "write-tests"],
+        skills: &["api-design", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     Stack {
@@ -1122,7 +1122,7 @@ static STACKS: &[Stack] = &[
             port: Some(4000),
         },
         notes: "If only the README exists, install Elixir and the Phoenix generator (`mix archive.install hex phx_new`).",
-        skills: &["database-schema", "write-tests"],
+        skills: &["database-schema", "write-tests", "observability-setup", "rate-limiting-and-abuse", "secrets-management", "bugs-first-code-review"],
         ..BASE
     },
     // ------------------------------------------------------------ mobile
@@ -1142,7 +1142,7 @@ static STACKS: &[Stack] = &[
             port: Some(8081),
         },
         notes: "Test on a phone with Expo Go or in the iOS Simulator. If only the README exists, run `npx create-expo-app .` first.",
-        skills: &["mobile-ui", "accessibility-audit"],
+        skills: &["mobile-ui", "accessibility-audit", "expo-react-native", "app-store-release"],
         ..BASE
     },
     Stack {
@@ -1161,7 +1161,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "If only the README exists, install Flutter and run `flutter create .`.",
-        skills: &["mobile-ui", "write-tests"],
+        skills: &["mobile-ui", "write-tests", "flutter-app", "app-store-release"],
         ..BASE
     },
     Stack {
@@ -1176,7 +1176,7 @@ static STACKS: &[Stack] = &[
             ("Sources/App.swift", "import SwiftUI\n\n@main\nstruct MainApp: App {\n    var body: some Scene {\n        WindowGroup {\n            Text(\"{title}\")\n                .font(.largeTitle)\n        }\n    }\n}\n"),
         ],
         notes: "Generate the Xcode project with XcodeGen (`xcodegen generate`) or create one in Xcode around Sources/. Build and run in the iOS Simulator.",
-        skills: &["mobile-ui", "accessibility-audit"],
+        skills: &["mobile-ui", "accessibility-audit", "swiftui-app", "app-store-release"],
         ..BASE
     },
     Stack {
@@ -1186,7 +1186,7 @@ static STACKS: &[Stack] = &[
         summary: "Native Android app in Kotlin",
         starter: &[README],
         notes: "Set the project up with Android Studio's Empty Activity (Compose) template, or write a minimal Gradle Kotlin project here. Needs the Android SDK.",
-        skills: &["mobile-ui", "accessibility-audit"],
+        skills: &["mobile-ui", "accessibility-audit", "app-store-release"],
         ..BASE
     },
     Stack {
@@ -1204,7 +1204,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(8100),
         },
-        skills: &["mobile-ui", "frontend-design"],
+        skills: &["mobile-ui", "frontend-design", "pwa-offline"],
         ..BASE
     },
     // ----------------------------------------------------------- desktop
@@ -1288,7 +1288,7 @@ static STACKS: &[Stack] = &[
             test: Some("swift test"),
             port: None,
         },
-        skills: &["mobile-ui", "accessibility-audit"],
+        skills: &["mobile-ui", "accessibility-audit", "swiftui-app"],
         ..BASE
     },
     Stack {
@@ -1330,7 +1330,7 @@ static STACKS: &[Stack] = &[
             test: Some("npm test"),
             port: None,
         },
-        skills: &["write-tests", "readme", "error-handling"],
+        skills: &["write-tests", "readme", "error-handling", "shell-script-safety", "dev-environment-repro"],
         ..BASE
     },
     Stack {
@@ -1353,7 +1353,7 @@ static STACKS: &[Stack] = &[
             test: Some(".venv/bin/pytest"),
             port: None,
         },
-        skills: &["write-tests", "readme"],
+        skills: &["write-tests", "readme", "shell-script-safety", "dev-environment-repro"],
         ..BASE
     },
     Stack {
@@ -1375,7 +1375,7 @@ static STACKS: &[Stack] = &[
             test: Some("cargo test"),
             port: None,
         },
-        skills: &["write-tests", "readme", "error-handling"],
+        skills: &["write-tests", "readme", "error-handling", "shell-script-safety", "dev-environment-repro"],
         ..BASE
     },
     Stack {
@@ -1396,7 +1396,7 @@ static STACKS: &[Stack] = &[
             test: Some("go test ./..."),
             port: None,
         },
-        skills: &["write-tests", "readme"],
+        skills: &["write-tests", "readme", "shell-script-safety", "dev-environment-repro"],
         ..BASE
     },
     Stack {
@@ -1484,7 +1484,7 @@ static STACKS: &[Stack] = &[
             ("src/main.js", "import Phaser from \"phaser\";\n\nclass Main extends Phaser.Scene {\n  create() {\n    this.add.text(40, 40, \"{title}\", { fontSize: \"32px\", color: \"#ffffff\" });\n  }\n}\n\nnew Phaser.Game({ type: Phaser.AUTO, width: 800, height: 600, parent: \"app\", scene: Main });\n"),
         ],
         conventions: npm(5173),
-        skills: &["game-loop", "performance"],
+        skills: &["game-loop", "performance", "game-feel-and-juice", "level-design"],
         ..BASE
     },
     Stack {
@@ -1501,7 +1501,7 @@ static STACKS: &[Stack] = &[
             ("src/main.js", "import * as THREE from \"three\";\n\nconst scene = new THREE.Scene();\nconst camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 200);\ncamera.position.set(0, 2, 6);\nconst renderer = new THREE.WebGLRenderer({ antialias: true });\nrenderer.setSize(innerWidth, innerHeight);\ndocument.querySelector(\"#app\").appendChild(renderer.domElement);\nscene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2));\nconst player = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ color: 0x44aa88 }));\nscene.add(player);\nconst keys = new Set();\naddEventListener(\"keydown\", (e) => keys.add(e.key));\naddEventListener(\"keyup\", (e) => keys.delete(e.key));\nrenderer.setAnimationLoop(() => {\n  if (keys.has(\"ArrowLeft\")) player.position.x -= 0.1;\n  if (keys.has(\"ArrowRight\")) player.position.x += 0.1;\n  renderer.render(scene, camera);\n});\n"),
         ],
         conventions: npm(5173),
-        skills: &["threejs-scene", "game-loop", "performance"],
+        skills: &["threejs-scene", "game-loop", "performance", "game-feel-and-juice", "react-three-fiber-scenes", "webgl-shader-effects"],
         ..BASE
     },
     Stack {
@@ -1518,7 +1518,7 @@ static STACKS: &[Stack] = &[
             ("src/main.js", "import { Engine, Scene, ArcRotateCamera, HemisphericLight, MeshBuilder, Vector3 } from \"@babylonjs/core\";\n\nconst canvas = document.getElementById(\"scene\");\nconst engine = new Engine(canvas, true);\nconst scene = new Scene(engine);\nconst camera = new ArcRotateCamera(\"cam\", Math.PI / 4, Math.PI / 3, 6, Vector3.Zero(), scene);\ncamera.attachControl(canvas, true);\nnew HemisphericLight(\"light\", new Vector3(0, 1, 0), scene);\nMeshBuilder.CreateBox(\"box\", {}, scene);\nengine.runRenderLoop(() => scene.render());\naddEventListener(\"resize\", () => engine.resize());\n"),
         ],
         conventions: npm(5173),
-        skills: &["threejs-scene", "game-loop"],
+        skills: &["threejs-scene", "game-loop", "game-feel-and-juice", "level-design"],
         ..BASE
     },
     Stack {
@@ -1540,7 +1540,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: None,
         },
-        skills: &["game-loop"],
+        skills: &["game-loop", "game-feel-and-juice", "level-design"],
         ..BASE
     },
     Stack {
@@ -1563,7 +1563,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "Bevy's first build takes several minutes.",
-        skills: &["game-loop", "performance"],
+        skills: &["game-loop", "performance", "game-feel-and-juice", "level-design"],
         ..BASE
     },
     Stack {
@@ -1587,7 +1587,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "Open the folder in the Godot editor to edit scenes visually.",
-        skills: &["game-loop"],
+        skills: &["game-loop", "game-feel-and-juice", "level-design"],
         ..BASE
     },
     // -------------------------------------------------------------- data
@@ -1611,7 +1611,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(8888),
         },
-        skills: &["data-analysis", "charts", "spreadsheet-cleanup"],
+        skills: &["data-analysis", "charts", "spreadsheet-cleanup", "data-scripts", "forecasting-basics"],
         ..BASE
     },
     Stack {
@@ -1633,7 +1633,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(8501),
         },
-        skills: &["data-analysis", "charts"],
+        skills: &["data-analysis", "charts", "dashboard-design", "data-scripts"],
         ..BASE
     },
     Stack {
@@ -1655,7 +1655,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(7860),
         },
-        skills: &["data-analysis"],
+        skills: &["data-analysis", "llm-evals"],
         ..BASE
     },
     Stack {
@@ -1677,7 +1677,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: None,
         },
-        skills: &["data-analysis", "spreadsheet-cleanup", "charts", "pdf-report"],
+        skills: &["data-analysis", "spreadsheet-cleanup", "charts", "pdf-report", "data-scripts", "ab-test-analysis"],
         ..BASE
     },
     Stack {
@@ -1699,7 +1699,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: None,
         },
-        skills: &["data-analysis", "write-tests"],
+        skills: &["data-analysis", "write-tests", "llm-evals"],
         ..BASE
     },
     Stack {
@@ -1722,7 +1722,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "Never delete or overwrite the user's files: read from inputs/ and write results to outputs/.",
-        skills: &["error-handling", "readme"],
+        skills: &["error-handling", "readme", "shell-script-safety", "data-scripts"],
         ..BASE
     },
     // ------------------------------------------------ extensions and bots
@@ -1779,7 +1779,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "The bot token goes in .env (never committed); the user creates the bot in the Discord Developer Portal.",
-        skills: &["bot-commands", "error-handling"],
+        skills: &["bot-commands", "error-handling", "rate-limiting-and-abuse", "secrets-management"],
         ..BASE
     },
     Stack {
@@ -1803,7 +1803,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "Tokens go in .env (never committed); the user creates the app at api.slack.com.",
-        skills: &["bot-commands", "error-handling"],
+        skills: &["bot-commands", "error-handling", "webhooks-integration", "secrets-management"],
         ..BASE
     },
     Stack {
@@ -1827,7 +1827,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "The token comes from @BotFather and goes in .env (never committed).",
-        skills: &["bot-commands"],
+        skills: &["bot-commands", "webhooks-integration", "secrets-management"],
         ..BASE
     },
     // ------------------------------------------------- docs and infra
@@ -1871,7 +1871,7 @@ static STACKS: &[Stack] = &[
             test: None,
             port: Some(8080),
         },
-        skills: &["docker", "security-review"],
+        skills: &["docker", "security-review", "secrets-management", "backups-and-restore"],
         ..BASE
     },
     Stack {
@@ -1893,7 +1893,7 @@ static STACKS: &[Stack] = &[
             port: None,
         },
         notes: "Never run `terraform apply` without the user's explicit go-ahead.",
-        skills: &["security-review", "ci-setup"],
+        skills: &["security-review", "ci-setup", "terraform-infra", "secrets-management"],
         ..BASE
     },
     Stack {
@@ -1905,7 +1905,7 @@ static STACKS: &[Stack] = &[
             README,
             (".github/workflows/ci.yml", "name: CI\non: [push, pull_request]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo \"Add build and test steps here\"\n"),
         ],
-        skills: &["ci-setup", "security-review"],
+        skills: &["ci-setup", "security-review", "ci-failure-triage", "secrets-management"],
         ..BASE
     },
 ];

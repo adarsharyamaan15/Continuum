@@ -62,6 +62,8 @@ pub struct AppState {
     pub acp_error: Option<String>,
     pub resolver: Arc<UiResolver>,
     pub desk: Arc<crate::desk::DeskManager>,
+    /// Telegram remote control.
+    pub remote: Arc<crate::remote::Remote>,
     /// Projects with a task currently running.
     pub running: Mutex<HashSet<ProjectId>>,
 }
@@ -161,8 +163,10 @@ impl AppState {
         ));
         // The orchestrator's first decision shouldn't wait on agent checks.
         desk.warm();
+        let remote = Arc::new(crate::remote::Remote::new(app.clone(), store.clone()));
         Ok(Self {
             desk,
+            remote,
             app,
             data_dir: data_dir.to_path_buf(),
             store,

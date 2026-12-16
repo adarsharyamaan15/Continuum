@@ -1921,7 +1921,10 @@ impl Orchestrator {
             }
             if seen.insert(record.id) {
                 let budget = MAX_NOTE_CHARS.min(MAX_TOTAL_CHARS - total);
-                let body = continuum_context::trim(&record.body, budget);
+                // Keep what matters for this request rather than the start.
+                let body =
+                    continuum_core::tokens::compress(&record.body, &task.spec.objective, budget)
+                        .text;
                 total += body.chars().count();
                 notes.push(MemoryNote {
                     kind: record.kind,
@@ -1933,10 +1936,24 @@ impl Orchestrator {
         // The universal memory: pinned notes, the best matches, the latest
         // preferences and this project's decisions (its own size budget
         // applies when the prompt is written).
-        for m in self
-            .store
-            .recall(&task.spec.objective, Some(task.project_id.as_str()), 12)?
-        {
+        let model = self.store.token_model();
+        let agent = task
+            .spec
+            .preferred_agents
+            .first()
+            .map(|a| a.as_str().to_owned())
+            .unwrap_or_else(|| "codex".to_owned());
+        let effort = task.spec.models.get(&agent).and_then(|m| m.effort.clone());
+        let seed = task.spec.objective.len() as u64;
+        let context = self.store.memory_context(
+            &task.spec.objective,
+            Some(task.project_id.as_str()),
+            &model,
+            &agent,
+            effort.as_deref(),
+            seed,
+        )?;
+        for m in context.chosen {
             notes.push(MemoryNote {
                 kind: "universal".into(),
                 title: format!("{}{}", if m.pinned { "★ " } else { "" }, m.kind),

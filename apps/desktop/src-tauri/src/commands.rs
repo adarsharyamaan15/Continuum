@@ -206,8 +206,8 @@ pub async fn agents_status(state: State<'_, AppState>) -> CmdResult<Vec<AgentSta
 
 #[derive(Serialize)]
 pub struct ProjectView {
-    id: String,
-    name: String,
+    pub id: String,
+    pub name: String,
     root: String,
     agent: String,
     allow_mixed_handoffs: bool,

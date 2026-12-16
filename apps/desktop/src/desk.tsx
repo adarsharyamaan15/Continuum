@@ -33,6 +33,7 @@ import type { AgentHealthInput, Project, Seat } from "./api";
 import {
   MemoryPanel,
   PreviewButton,
+  RemotePanel,
   SkillsPanel,
   StackPicker,
   TeamSuggestPanel,
@@ -289,7 +290,14 @@ export function DeskScreen(props: {
         const lead = made[at >= 0 ? at : 0];
         if (!lead) throw new Error("The team has no screens.");
         chooseSeat(lead.id);
-        await start({ ...firstMessage(s.text), agent: lead.agent, role_id: lead.role_id, team: made.length > 1, seat_id: lead.id });
+        await start({
+          ...firstMessage(s.text),
+          agent: lead.agent,
+          role_id: lead.role_id,
+          team: made.length > 1,
+          seat_id: lead.id,
+          roles: members.map((m) => m.role_id),
+        });
       } finally {
         setSettingUp(false);
       }
@@ -333,7 +341,7 @@ export function DeskScreen(props: {
   };
 
   const tasks = state?.tasks ?? [];
-  const [drawer, setDrawer] = useState<"projects" | "access" | "skills" | "memory" | null>(null);
+  const [drawer, setDrawer] = useState<"projects" | "access" | "skills" | "memory" | "remote" | null>(null);
   // A new chat's choices: its stack, extra skills and the files it starts with.
   const [stackPick, setStackPick] = useState<StackPick | null>(null);
   const [showStacks, setShowStacks] = useState(false);
@@ -483,6 +491,13 @@ export function DeskScreen(props: {
               title="What every agent remembers"
             >
               ◉ MEMORY
+            </button>
+            <button
+              className={drawer === "remote" ? "on" : ""}
+              onClick={() => setDrawer(drawer === "remote" ? null : "remote")}
+              title="Control Continuum from Telegram"
+            >
+              ⌁ REMOTE
             </button>
             <button className={drawer === "access" ? "on" : ""} onClick={() => setDrawer(drawer === "access" ? null : "access")}>
               {props.project ? (
@@ -929,6 +944,17 @@ export function DeskScreen(props: {
             <MemoryPanel projectId={props.project?.id ?? null} projectName={props.project?.name ?? null} />
           </aside>
         )}
+        {drawer === "remote" && (
+          <aside className="zone drawer right" style={zoneStyle(ZONES.drawerRight)}>
+            <div className="drawer-head">
+              <span>REMOTE · TELEGRAM</span>
+              <button className="link" onClick={() => setDrawer(null)} aria-label="Close">
+                <Icon file={ICONS.close} glyph="✕" />
+              </button>
+            </div>
+            <RemotePanel />
+          </aside>
+        )}
         {showStacks && <StackPicker value={stackPick} onPick={setStackPick} onClose={() => setShowStacks(false)} />}
         {drawer === "access" && (
           <aside className="zone drawer right" style={zoneStyle(ZONES.drawerRight)}>
@@ -1348,7 +1374,7 @@ function DeskTaskCard(props: {
   const app = appId ?? props.apps[0]?.id ?? null;
   const progress = task.events.filter(
     (e) =>
-      ["routed", "rerouted", "handoff_answered", "handed_on", "coordinator", "project", "project_skipped", "command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan", "remembered"].includes(e.kind) ||
+      ["routed", "rerouted", "handoff_answered", "handed_on", "coordinator", "project", "project_skipped", "command", "note", "refused", "refused_access", "unexpected", "error", "applied", "action_failed", "discarded", "outputs", "plan", "remembered", "context"].includes(e.kind) ||
       // The model a run used, when the screen sets one.
       (e.kind === "started" && (e.payload.model || e.payload.effort)),
   );
@@ -1463,6 +1489,13 @@ function describeEvent(kind: string, p: Record<string, unknown>): string {
       return `ran ${String(p.command ?? "").replace(/^\/bin\/zsh -lc /, "")}${p.exit_code === 0 ? "" : ` (exit ${String(p.exit_code)})`}`;
     case "note":
       return String(p.text ?? "");
+    case "context": {
+      const offered = Number(p.offered_chars ?? 0);
+      const sent = Number(p.sent_chars ?? 0);
+      const est = Number(p.estimated_tokens ?? 0);
+      const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+      return `⚡ Prompt ≈ ${k(est)} tokens${offered > sent ? ` · context trimmed ${k(offered)} → ${k(sent)} chars` : ""}${p.notes ? ` · ${String(p.notes)} memory note(s)` : ""}`;
+    }
     case "remembered": {
       const notes = (p.notes as { kind: string; text: string; merged: boolean }[] | undefined) ?? [];
       return `◉ Remembered ${notes.map((n) => `${n.kind}: ${n.text}${n.merged ? " (again)" : ""}`).join(" · ")}`;

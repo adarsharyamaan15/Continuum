@@ -194,16 +194,35 @@ The command center is drawn as a top-down pixel office (`src/office.tsx`, `src/o
   - **Codex or Claude:** each new screen gets the role's preferred agent. An agent that isn't ready or has used 85% or more of a usage window gets no new screens if the other is fine. Otherwise new screens are spread so neither agent gets more than about 60%.
   - **Your screens:** a screen you already have with the same role is reused, keeping its agent. New screens stop at the 12-screen limit: the reviewer is left out first, then the coordinator, then the least-needed worker, and the panel says who.
   - **Panel:** each member shows its role, why it's there, Codex or Claude (**⇄** switches a new screen), and whether it's a new screen or yours. **✕** leaves a member out. The foot shows how many screens are new and the minimum number of agent runs.
+  - **Plans:** three tabs, **BEST RESULT**, **BALANCED** (the default) and **LOWEST USAGE**, set each member's model and effort (`crates/core/src/models.rs`): the strongest model at high effort for coordinators and reviewers, or the smallest model that fits each role at low effort. Each member has its own **model** and **effort** pickers, from the models each CLI lists (Codex's from its app server). The foot estimates the plan's tokens from your own recent runs and says when there's no history yet.
+  - **+ ADD ROLE** adds any built-in or custom role to the team.
   - **START WITH THIS TEAM** (focused, so Enter accepts) adds the screens (`team_setup`; in the office their desks arrive and the people walk in), then starts the project: as a team run led by the coordinator, or on the single member's screen. **JUST “…”** starts on the screen picked in the console, as before. **BACK**, or editing the request, closes the panel. If the suggestion can't be made, START works as before.
 - **START WITH THIS TEAM** (or JUST “…”) creates `~/Continuum Projects/<name>/` (changeable in PROJECTS), sets it up, and sends the message. The setup log shows on the main display.
 - **Staying in a project:** the app reopens the last project at launch. The top bar's project chip has **＋ NEW**, which leaves it for a new chat. PROJECTS lists every project with its stack and a **REVEAL** (in Finder) button.
-- **✦ SKILLS** (top bar): browse the 52 built-in skills and your own. In a project, the switches install or remove a skill for both agents. Before a chat, they pick skills for the next project. **+ WRITE A SKILL** saves your own.
+- **✦ SKILLS** (top bar): browse the 164 built-in skills and your own, filtered by **ALL**, **FOR CLAUDE** or **FOR CODEX**; a badge marks skills written for one agent. In a project, the switches install or remove a skill. Before a chat, they pick skills for the next project. **+ WRITE A SKILL** saves your own.
 - **Inside a project:**
   - the conversation;
   - the project's team boards (team runs now work inside projects);
   - **⟲ CHECKPOINTS**, with **CHANGES** (file list, per-file diff, line comments, **SEND COMMENTS TO …**) and **UNDO TO HERE** (shows the files first; can itself be undone), see ADR 0010;
   - **▶ PREVIEW** in the top bar runs the project and opens it in a Preview window (↗ opens it in your browser, ■ stops it).
 - **The top bar** shows one compact meter per agent: its status light, then the 5-hour and weekly usage left (details on hover).
+
+## Memory, models, skills and remote (ADR 0011, ADR 0012)
+
+- **Models per screen:** the screen editor has **Model** and **Effort** pickers. Claude runs get `--model`, `--effort` and a fallback model; Codex runs get the model and reasoning effort. A task card's first line says which ran ("Started on opus · high effort").
+- **◉ MEMORY** (top bar): the universal memory every agent shares, across projects.
+  - **Kinds and scope:** preferences, decisions, facts, lessons, summaries and references, either for every project or for one.
+  - **Who adds notes:** you add, edit, pin and delete them. Agents add notes by ending a line with `REMEMBER: <kind>: <note>`, and the card shows "◉ Remembered …".
+  - **⇪ IMPORT FILES / ⇪ IMPORT FOLDER** turn documents (text, code, Markdown, CSV, PDF, Word, RTF, HTML, ODT; Excel files aren't read yet) into reference notes. ChatGPT and Claude chat exports give only the personal statements in your own messages.
+  - **Safety:** secrets are redacted and near-duplicates merged before anything is stored.
+- **Token minimizer:** a small local model learns, from each run, how many tokens each agent's prompts cost and which notes agents actually use. Each prompt gets only the notes worth their tokens, within a budget set by the screen's effort, and long earlier results are shortened to what the request needs. Task cards show "⚡ Prompt ≈ N tokens · context trimmed A → B chars · K memory note(s)"; the MEMORY drawer shows the totals.
+- **Skills per agent:** a project installs at most 24 skills per agent, each only for the agent it was written for: your picks first, then the stack's, every team member's role's, then the agent's defaults.
+- **⌁ REMOTE** (top bar): control Continuum from Telegram through your own bot.
+  - **Setup:** make a bot with @BotFather, paste its token (kept in the Keychain), and send the 6-digit pairing code from your own account.
+  - **Who it obeys:** only that account, in its private chat.
+  - **Commands:** `/status`, `/new`, plain text to the current project, `/projects`, `/screens`, `/stop`, `/approvals` (off unless allowed), `/remember`, `/recall`, `/usage`.
+  - **Notifications:** finished, failed and needs-you messages arrive in the chat.
+  - **DISCONNECT** removes the token from the Keychain.
 
 ## Projects in the command center
 
@@ -220,6 +239,7 @@ Live checks (2026-12-13, Codex only; Claude was kept out to save its plan usage)
 - Agents talking back and forth mid-step: results pass forward along the plan or through an accepted handoff, not as a live chat. A team step can't ask to hand work on; the coordinator's plan decides who does what.
 - The orchestrator matches words, not meaning: it can miss a fit phrased in unusual terms, and the user can always keep a request where they sent it.
 - Per-seat usage (Codex reports account-wide usage; Claude Code reports nothing until a limit is hit).
+- Remote control through WhatsApp: Telegram only for now (ADR 0012).
 
 ## Art follow-up for the side-by-side layout
 

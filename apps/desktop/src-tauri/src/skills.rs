@@ -3,11 +3,38 @@
 //! `.claude/skills/` (read by Claude Code), so both agents load the same
 //! playbooks natively.
 
+use continuum_core::skills::{Target, MAX_PER_AGENT};
 use continuum_storage::Store;
 use std::path::Path;
 
 /// Where each agent looks for a project's skills.
 pub const SKILL_DIRS: [&str; 2] = [".agents/skills", ".claude/skills"];
+
+/// The folder each agent reads, with its agent id.
+const AGENT_DIRS: [(&str, &str); 2] = [
+    ("codex", ".agents/skills"),
+    ("claude-code", ".claude/skills"),
+];
+
+/// A skill ready to write into a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillFile {
+    pub name: String,
+    pub md: String,
+    pub target: Target,
+}
+
+/// `names` without repeats, in first-seen order (earlier names win the
+/// per-agent cap).
+pub fn ordered(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
 
 /// A skill name as the standard allows: lowercase letters, digits and
 /// dashes, at most 64 characters.
@@ -50,44 +77,77 @@ pub fn custom_skill_md(name: &str, description: &str, body: &str) -> String {
     )
 }
 
-/// `(name, SKILL.md)` for each named skill that exists, built-in first,
-/// then the user's own.
-pub fn files_for(store: &Store, names: &[String]) -> Vec<(String, String)> {
+/// The skill for each name that exists (built-in first, then the user's
+/// own, which are for both agents), in the order given.
+pub fn files_for(store: &Store, names: &[String]) -> Vec<SkillFile> {
     let custom = store.custom_skills().unwrap_or_default();
     names
         .iter()
         .filter(|n| valid_name(n))
         .filter_map(|n| {
-            builtin_skill(n)
-                .or_else(|| {
-                    custom
-                        .iter()
-                        .find(|c| &c.name == n)
-                        .map(|c| custom_skill_md(&c.name, &c.description, &c.body))
-                })
-                .map(|md| (n.clone(), md))
+            if let Some(doc) = continuum_core::skills::skill_doc(n) {
+                return Some(SkillFile {
+                    name: n.clone(),
+                    md: doc.body.to_owned(),
+                    target: doc.target,
+                });
+            }
+            custom.iter().find(|c| &c.name == n).map(|c| SkillFile {
+                name: n.clone(),
+                md: custom_skill_md(&c.name, &c.description, &c.body),
+                target: Target::Both,
+            })
         })
         .collect()
 }
 
-/// Writes skills into a project for both agents; returns how many.
-pub fn install(root: &Path, files: &[(String, String)]) -> usize {
+/// Writes skills into a project, each into the folder of every agent it's
+/// for, at most [`MAX_PER_AGENT`] per agent (earlier skills first).
+/// Returns how many skills were written for at least one agent.
+pub fn install(root: &Path, files: &[SkillFile]) -> usize {
     let mut count = 0;
-    for (name, md) in files {
-        if !valid_name(name) {
+    let mut per_agent = [
+        installed_in(root, AGENT_DIRS[0].1),
+        installed_in(root, AGENT_DIRS[1].1),
+    ];
+    for f in files {
+        if !valid_name(&f.name) {
             continue;
         }
-        let mut ok = true;
-        for dir in SKILL_DIRS {
-            let folder = root.join(dir).join(name);
-            ok &= std::fs::create_dir_all(&folder).is_ok()
-                && std::fs::write(folder.join("SKILL.md"), md).is_ok();
+        let mut wrote = false;
+        for (i, (agent, dir)) in AGENT_DIRS.iter().enumerate() {
+            if !f.target.includes(agent) {
+                continue;
+            }
+            let folder = root.join(dir).join(&f.name);
+            let present = folder.join("SKILL.md").is_file();
+            if !present && per_agent[i] >= MAX_PER_AGENT {
+                continue;
+            }
+            if std::fs::create_dir_all(&folder).is_ok()
+                && std::fs::write(folder.join("SKILL.md"), &f.md).is_ok()
+            {
+                wrote = true;
+                if !present {
+                    per_agent[i] += 1;
+                }
+            }
         }
-        if ok {
+        if wrote {
             count += 1;
         }
     }
     count
+}
+
+fn installed_in(root: &Path, dir: &str) -> usize {
+    std::fs::read_dir(root.join(dir))
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.path().join("SKILL.md").is_file())
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Removes a skill from a project (both agents' folders).
@@ -136,6 +196,8 @@ pub struct SkillInfo {
     description: String,
     category: String,
     builtin: bool,
+    /// `both`, `claude` or `codex`: which agents get it.
+    target: &'static str,
     /// For the user's own skills: its id, to edit or delete it.
     id: Option<String>,
 }
@@ -155,6 +217,7 @@ pub fn skill_catalog(state: State<'_, AppState>) -> CmdResult<Vec<SkillInfo>> {
                 description: c.description,
                 category: "yours".into(),
                 builtin: false,
+                target: Target::Both.label(),
                 id: Some(c.id),
             }),
     );
@@ -169,6 +232,7 @@ fn builtin_catalog() -> Vec<SkillInfo> {
             description: d.description.clone(),
             category: d.category.to_owned(),
             builtin: true,
+            target: d.target.label(),
             id: None,
         })
         .collect()
@@ -260,11 +324,16 @@ mod tests {
     fn skills_install_for_both_agents_and_come_off_again() {
         let dir = tempfile::tempdir().unwrap();
         let files = vec![
-            (
-                "seo".to_owned(),
-                custom_skill_md("seo", "Search\nfriendly", "Do it."),
-            ),
-            ("../escape".to_owned(), "x".to_owned()),
+            SkillFile {
+                name: "seo".to_owned(),
+                md: custom_skill_md("seo", "Search\nfriendly", "Do it."),
+                target: Target::Both,
+            },
+            SkillFile {
+                name: "../escape".to_owned(),
+                md: "x".to_owned(),
+                target: Target::Both,
+            },
         ];
         assert_eq!(install(dir.path(), &files), 1, "bad names are skipped");
         let md = std::fs::read_to_string(dir.path().join(".agents/skills/seo/SKILL.md")).unwrap();
@@ -274,5 +343,57 @@ mod tests {
         uninstall(dir.path(), "seo").unwrap();
         assert!(installed(dir.path()).is_empty());
         assert!(!dir.path().parent().unwrap().join("escape").exists());
+    }
+
+    #[test]
+    fn each_agent_gets_only_its_skills_and_at_most_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = continuum_storage::Store::open_in_memory(std::sync::Arc::new(
+            continuum_core::ManualClock::new(0),
+        ))
+        .unwrap();
+        let files = files_for(
+            &store,
+            &ordered(
+                [
+                    "final-self-review",
+                    "precise-patch-edits",
+                    "design-references",
+                    "final-self-review",
+                ]
+                .map(String::from),
+            ),
+        );
+        assert_eq!(files.len(), 3, "repeats are dropped");
+        install(dir.path(), &files);
+        let has = |dir_name: &str, skill: &str| {
+            dir.path()
+                .join(dir_name)
+                .join(skill)
+                .join("SKILL.md")
+                .is_file()
+        };
+        assert!(
+            has(".claude/skills", "final-self-review")
+                && !has(".agents/skills", "final-self-review")
+        );
+        assert!(
+            has(".agents/skills", "precise-patch-edits")
+                && !has(".claude/skills", "precise-patch-edits")
+        );
+        assert!(
+            has(".agents/skills", "design-references")
+                && has(".claude/skills", "design-references")
+        );
+        // The cap: far more skills than fit, and each folder stops at it.
+        let all: Vec<String> = continuum_core::skills::builtin_skills()
+            .iter()
+            .map(|d| d.name.to_owned())
+            .collect();
+        install(dir.path(), &files_for(&store, &all));
+        for d in SKILL_DIRS {
+            let n = std::fs::read_dir(dir.path().join(d)).unwrap().count();
+            assert_eq!(n, MAX_PER_AGENT, "{d}");
+        }
     }
 }

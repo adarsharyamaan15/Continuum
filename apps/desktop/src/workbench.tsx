@@ -2,12 +2,16 @@
 // setup log, checkpoints (undo), the changes review and the preview button.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   chat,
   errorText,
   memory,
+  remote,
   type MemoryEntry,
   type MemoryView,
+  type RemoteView,
+  type TokenStats,
   points,
   preview,
   skills,
@@ -118,19 +122,6 @@ export function nearestEffort(want: string | null, offered: string[]): string | 
   return offered[0] ?? null;
 }
 
-/** The model of the same strength on the other agent (when a member moves between Codex and Claude). */
-export function equivalentPick(models: ModelCatalog, from: string, pick: ModelPick, to: string): ModelPick {
-  const tier: ModelTier =
-    modelsOf(models, from).find((m) => m.id === pick.model)?.tier ?? (from === "codex" && !pick.model ? "top" : "standard");
-  if (to === "claude-code") {
-    const m = models.claude.find((x) => x.tier === tier) ?? models.claude.find((x) => x.tier === "standard");
-    return { model: m?.id ?? null, effort: nearestEffort(pick.effort, CLAUDE_EFFORTS) };
-  }
-  const light = models.codex.find((x) => x.tier === "light");
-  const model = tier === "light" && light ? light.id : null;
-  return { model, effort: nearestEffort(pick.effort, effortsFor(models, "codex", model)) };
-}
-
 /** The pick a plan gives a member (mirrors the backend's `tier_for`). */
 export function planPick(models: ModelCatalog, plan: TeamPlan, agent: string, kind: TeamMember["kind"], category: string): ModelPick {
   const heavy = ["build", "design", "data"].includes(category);
@@ -222,7 +213,8 @@ export function TeamSuggestPanel(props: {
   const swap = (i: number) => {
     const m = members[i];
     const to = m.agent === "codex" ? "claude-code" : "codex";
-    const pick = equivalentPick(models, m.agent, m.model.pick, to);
+    // The plan's choice for this kind of work on the other agent.
+    const pick = planPick(models, plan, to, m.kind, m.category);
     update(i, { agent: to, model: { ...m.model, pick } });
   };
   const drop = (i: number) => setMembers(members.filter((_, j) => j !== i));
@@ -541,6 +533,30 @@ export function MemoryPanel(props: { projectId: string | null; projectName: stri
       setDraft("");
     });
   };
+  const [importing, setImporting] = useState(false);
+  const [report, setReport] = useState<string | null>(null);
+  const [stats, setStats] = useState<TokenStats | null>(null);
+  useEffect(() => {
+    memory.tokenStats().then(setStats).catch(() => setStats(null));
+  }, [view]);
+  const importFrom = async (directory: boolean) => {
+    const picked = await openDialog({
+      multiple: true,
+      directory,
+      title: directory ? "Import folders into memory" : "Import files into memory",
+    });
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    if (!paths.length) return;
+    setImporting(true);
+    setReport(null);
+    await act(async () => {
+      const r = await memory.importPaths(paths, here && props.projectId ? props.projectId : "global");
+      setReport(
+        `Read ${r.files} file(s)${r.conversations ? ` and ${r.conversations} chat(s)` : ""}: ${r.added} new note(s), ${r.merged} already known.${r.skipped.length ? ` Skipped: ${r.skipped.slice(0, 4).join("; ")}${r.skipped.length > 4 ? "…" : ""}` : ""}`,
+      );
+    });
+    setImporting(false);
+  };
   const where = (m: MemoryEntry) =>
     m.scope === "global" ? "everywhere" : m.scope === props.projectId ? (props.projectName ?? "this project") : "another project";
   return (
@@ -578,6 +594,22 @@ export function MemoryPanel(props: { projectId: string | null; projectName: stri
           </button>
         </div>
       </div>
+      <div className="memory-import">
+        <button onClick={() => void importFrom(false)} disabled={importing} title="Documents, notes, PDFs, Word files, spreadsheets, code, or a ChatGPT/Claude export (.zip or conversations.json)">
+          ⇪ IMPORT FILES
+        </button>
+        <button onClick={() => void importFrom(true)} disabled={importing}>
+          ⇪ IMPORT FOLDER
+        </button>
+        {importing && <span className="tiny muted">Reading…</span>}
+      </div>
+      {report && <p className="tiny memory-report">{report}</p>}
+      {stats && stats.stats.prompts > 0 && (
+        <p className="tiny muted token-stats" title="The token minimizer picks the notes and earlier results worth their tokens, compresses long context, and learns from every run.">
+          ⚡ Token minimizer: ≈ {stats.stats.tokens_saved >= 1000 ? `${Math.round(stats.stats.tokens_saved / 1000)}k` : stats.stats.tokens_saved} tokens saved over {stats.stats.prompts} prompt(s); learned from {stats.codex.runs + stats.claude.runs} run(s)
+          {stats.notes_judged > 0 && `, ${Math.round((100 * stats.notes_used) / stats.notes_judged)}% of chosen notes used`}.
+        </p>
+      )}
       <div className="memory-filter">
         <input value={query} placeholder="Search memory" onChange={(e) => setQuery(e.target.value)} />
         <span className="md-tabs">
@@ -657,6 +689,145 @@ export function MemoryPanel(props: { projectId: string | null; projectName: stri
           </li>
         )}
       </ul>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- remote
+
+/**
+ * REMOTE: control Continuum from Telegram. The user makes their own bot
+ * with @BotFather, pastes its token (kept in the macOS Keychain), and pairs
+ * their Telegram account with a one-time code.
+ */
+export function RemotePanel() {
+  const [view, setView] = useState<RemoteView | null>(null);
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const load = () => remote.status().then(setView).catch((e) => setError(errorText(e)));
+  useEffect(() => {
+    void load();
+    const stop = listen("continuum-remote", () => void load());
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      void stop.then((f) => f());
+      window.clearInterval(t);
+    };
+  }, []);
+  const act = async (work: () => Promise<RemoteView>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      setView(await work());
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!view) return <p className="tiny muted">Loading…</p>;
+  const left = view.code_expires_at ? Math.max(0, Math.round((view.code_expires_at - now) / 1000)) : 0;
+  return (
+    <div className="remote-panel">
+      <p className="tiny muted">
+        Check on your agents, start work, stop tasks and get told when things finish, from Telegram on your phone.
+        Messages pass through Telegram's servers (bot chats aren't end-to-end encrypted). Only the Telegram account you pair can control Continuum.
+      </p>
+      {error && <p className="error small">{error}</p>}
+      {view.last_error && <p className="error small">{view.last_error}</p>}
+      {!view.connected ? (
+        <ol className="remote-steps">
+          <li>
+            In Telegram, open{" "}
+            <button className="link" onClick={() => void remote.open("botfather").catch((e) => setError(errorText(e)))}>
+              @BotFather
+            </button>
+            , send <code>/newbot</code>, and pick a name and a username for your bot.
+          </li>
+          <li>BotFather replies with a token like <code>123456789:AA…</code>. Paste it here:</li>
+          <li className="remote-token">
+            <input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="Bot token"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && token.trim()) void act(() => remote.connect(token.trim()).finally(() => setToken("")));
+              }}
+            />
+            <button className="primary" disabled={busy || !token.trim()} onClick={() => void act(() => remote.connect(token.trim()).finally(() => setToken("")))}>
+              {busy ? "CHECKING…" : "CONNECT"}
+            </button>
+          </li>
+          <li className="tiny muted">Continuum checks the token with Telegram and keeps it in your macOS Keychain, not in its database.</li>
+        </ol>
+      ) : (
+        <>
+          <p className="remote-bot">
+            Bot <b>@{view.bot}</b> · {view.polling ? <span className="ok">listening</span> : <span className="muted">not listening</span>}
+          </p>
+          {view.paired ? (
+            <p>
+              Paired with <b>{view.paired}</b>. Send <code>/help</code> to your bot to see what it can do.
+            </p>
+          ) : view.code && left > 0 ? (
+            <div className="remote-pair">
+              <p>Pair your Telegram account: open your bot and send</p>
+              <p className="remote-code">/pair {view.code}</p>
+              <p className="tiny muted">
+                or{" "}
+                <button className="link" onClick={() => void remote.open("bot").catch((e) => setError(errorText(e)))}>
+                  open @{view.bot}
+                </button>{" "}
+                and press Start. The code works for {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} more.
+              </p>
+            </div>
+          ) : (
+            <p className="tiny">
+              Not paired. <button className="link" onClick={() => void act(remote.newCode)}>MAKE A PAIRING CODE</button>
+            </p>
+          )}
+          <label className="remote-option">
+            <input type="checkbox" checked={view.notify} onChange={(e) => void act(() => remote.options(e.target.checked, view.allow_approvals))} />
+            Tell me when work finishes, fails or needs me
+          </label>
+          <label className="remote-option">
+            <input
+              type="checkbox"
+              checked={view.allow_approvals}
+              onChange={(e) => void act(() => remote.options(view.notify, e.target.checked))}
+            />
+            Let me answer agents' approval requests from Telegram (each answer applies once)
+          </label>
+          <div className="row gap">
+            {view.paired && (
+              <button onClick={() => void act(remote.newCode)} disabled={busy} title="Pair a different Telegram account">
+                PAIR AGAIN
+              </button>
+            )}
+            <button className="danger" onClick={() => void act(remote.disconnect)} disabled={busy}>
+              DISCONNECT
+            </button>
+          </div>
+          <p className="tiny muted">
+            Disconnecting stops listening and removes the token from the Keychain. To revoke the token itself, send
+            <code> /revoke</code> or <code>/token</code> to @BotFather.
+          </p>
+        </>
+      )}
+      <details className="tiny remote-help">
+        <summary>What the bot understands</summary>
+        <p>
+          <code>/status</code> screens and running work · <code>/new &lt;request&gt;</code> start a project · any
+          text goes to the current project · <code>/projects</code>, <code>/use N</code> · <code>/screens</code>,{" "}
+          <code>/screen N</code> · <code>/stop</code> · <code>/approvals</code> · <code>/remember &lt;note&gt;</code> ·{" "}
+          <code>/recall &lt;words&gt;</code> · <code>/usage</code> · <code>/unpair</code>
+        </p>
+      </details>
     </div>
   );
 }
@@ -785,7 +956,10 @@ export function SkillsPanel(props: {
     }
   };
   const q = query.trim().toLowerCase();
-  const shown = (all ?? []).filter((s) => !q || `${s.name} ${s.description} ${s.category}`.toLowerCase().includes(q));
+  const [agentFilter, setAgentFilter] = useState<"all" | "claude" | "codex">("all");
+  const shown = (all ?? [])
+    .filter((s) => !q || `${s.name} ${s.description} ${s.category}`.toLowerCase().includes(q))
+    .filter((s) => agentFilter === "all" || s.target === agentFilter);
   const categories = [...new Set(shown.map((s) => s.category))];
   return (
     <div className="skills-panel">
@@ -794,7 +968,14 @@ export function SkillsPanel(props: {
           ? "Skills on for this project are in .agents/skills (Codex) and .claude/skills (Claude). Screens' roles add their own."
           : "Pick skills for your next project. Its stack and the screen's role add theirs automatically."}
       </p>
-      <input placeholder="Search skills" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <input placeholder={`Search ${all?.length ?? ""} skills`} value={query} onChange={(e) => setQuery(e.target.value)} />
+      <span className="md-tabs skills-agents">
+        {(["all", "claude", "codex"] as const).map((a) => (
+          <button key={a} className={agentFilter === a ? "on" : ""} onClick={() => setAgentFilter(a)}>
+            {a === "all" ? "ALL" : a === "claude" ? "FOR CLAUDE" : "FOR CODEX"}
+          </button>
+        ))}
+      </span>
       {error && <div className="banner error">{error}</div>}
       {categories.map((c) => (
         <div key={c} className="skill-group">
@@ -804,7 +985,14 @@ export function SkillsPanel(props: {
             .map((s) => (
               <label key={s.name} className={`skill-row ${on(s.name) ? "on" : ""}`} title={s.description}>
                 <input type="checkbox" checked={on(s.name)} onChange={() => toggle(s.name)} />
-                <span className="skill-name">{s.name}</span>
+                <span className="skill-name">
+                  {s.name}
+                  {s.target && s.target !== "both" && (
+                    <em className={`skill-for for-${s.target}`} title={s.target === "claude" ? "Written for Claude Code's tools; only Claude gets it" : "Written for Codex's tools; only Codex gets it"}>
+                      {s.target === "claude" ? "CLAUDE" : "CODEX"}
+                    </em>
+                  )}
+                </span>
                 <span className="skill-desc">{s.description}</span>
                 {!s.builtin && s.id && (
                   <button

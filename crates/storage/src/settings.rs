@@ -16,7 +16,24 @@ pub struct CustomSkill {
     pub body: String,
 }
 
+/// Where the token minimizer keeps what it learned.
+const TOKEN_MODEL_KEY: &str = "token_model";
+
 impl Store {
+    /// What the token minimizer has learned (defaults if nothing yet).
+    pub fn token_model(&self) -> continuum_core::tokens::TokenModel {
+        self.setting(TOKEN_MODEL_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_token_model(&self, model: &continuum_core::tokens::TokenModel) -> Result<()> {
+        let json = serde_json::to_string(model)?;
+        self.set_setting(TOKEN_MODEL_KEY, Some(&json))
+    }
+
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn()?

@@ -20,6 +20,7 @@ use continuum_core::grant::{Access, AppGrant, Grant, GrantKind, Need};
 use continuum_core::memory;
 use continuum_core::role::Role;
 use continuum_core::router::{self, Candidate, PlannedStep, Route};
+use continuum_core::tokens::{self, ChunkFeatures, TokenModel};
 use continuum_core::ProjectId;
 use continuum_storage::{
     DeskAction, DeskTask, NewStep, Seat, Store, TeamRun, TERMINAL_DESK_STATES,
@@ -96,6 +97,43 @@ pub struct DeskManager {
     /// What the orchestrator last learned about each agent: why it can't
     /// take work (if it can't), and until when that answer stands.
     health: Mutex<HashMap<String, Health>>,
+    /// The token minimizer's learned model (saved after each run).
+    tokens: Mutex<TokenModel>,
+    /// Prompts of running tasks, kept to learn from once they finish.
+    pending: Mutex<HashMap<String, PendingRun>>,
+}
+
+/// The memory part of a prompt, and what went into choosing it.
+struct MemorySection {
+    text: String,
+    offered: usize,
+    sent: usize,
+    chosen: Vec<i64>,
+    considered: Vec<(continuum_storage::MemoryEntry, ChunkFeatures)>,
+}
+
+/// All the input tokens a run's prompt cost, from the usage its CLI
+/// reported (Codex counts cached input inside `input_tokens`; Claude
+/// reports cache reads and writes separately).
+fn prompt_tokens(agent: &str, usage: &serde_json::Value) -> Option<f64> {
+    let n = |k: &str| usage.get(k).and_then(serde_json::Value::as_f64);
+    let input = n("input_tokens")?;
+    Some(if agent == CLAUDE {
+        input
+            + n("cache_creation_input_tokens").unwrap_or(0.0)
+            + n("cache_read_input_tokens").unwrap_or(0.0)
+    } else {
+        input
+    })
+}
+
+/// A running task's prompt and the memory considered for it.
+struct PendingRun {
+    agent: String,
+    prompt: String,
+    request: String,
+    considered: Vec<(continuum_storage::MemoryEntry, ChunkFeatures)>,
+    chosen: Vec<i64>,
 }
 
 #[derive(Clone)]
@@ -181,13 +219,15 @@ impl DeskManager {
         let _ = store.interrupt_unfinished_team_runs();
         Self {
             notifier,
-            store,
             root: data_dir.join("desk"),
             codex,
             claude,
             running: Mutex::new(HashMap::new()),
             team_lock: Mutex::new(()),
             health: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(store.token_model()),
+            pending: Mutex::new(HashMap::new()),
+            store,
         }
     }
 
@@ -852,17 +892,41 @@ impl DeskManager {
         // A team step can read its prerequisites' outputs (Continuum's own
         // staging folders) and is told what they reported.
         let is_plan = task.plan_key.as_deref() == Some(PLAN_KEY);
+        // The screen's model and effort (only for the agent the screen is
+        // set up for).
+        let seat = task
+            .seat_id
+            .as_deref()
+            .and_then(|s| self.store.seat(s).ok().flatten());
+        let pick = seat
+            .as_ref()
+            .filter(|s| s.agent == agent)
+            .map(|s| s.model_pick())
+            .unwrap_or_default();
+        // Earlier steps' results are compressed to what this step needs.
+        let mut offered = 0usize;
+        let mut sent = 0usize;
+        let mut squeeze = |section: String| {
+            let c = tokens::compress(
+                &section,
+                &task.request,
+                tokens::step_budget(pick.effort.as_deref()),
+            );
+            offered += c.before;
+            sent += c.after;
+            c.text
+        };
         let context = match &task.team_id {
             Some(team) if !is_plan => {
                 let (section, dirs) = self.team_context(team, &task)?;
                 readable.extend(dirs);
-                Some((section, "Your step:"))
+                Some((squeeze(section), "Your step:"))
             }
             // Work another screen handed over: its results come along.
             None if !task.depends_on.is_empty() => {
                 let (section, dirs) = self.handoff_context(&task)?;
                 readable.extend(dirs);
-                Some((section, "What you're asked to do:"))
+                Some((squeeze(section), "What you're asked to do:"))
             }
             _ => None,
         };
@@ -898,26 +962,46 @@ impl DeskManager {
                 &out,
             )
         };
-        // The screen's model and effort (only for the agent the screen is
-        // set up for), and the universal memory, sized to that effort.
-        let seat = task
-            .seat_id
-            .as_deref()
-            .and_then(|s| self.store.seat(s).ok().flatten());
-        let pick = seat
-            .as_ref()
-            .filter(|s| s.agent == agent)
-            .map(|s| s.model_pick())
-            .unwrap_or_default();
+        // The universal memory: the notes worth their tokens for this
+        // request, within the budget for the screen's effort.
         let project_scope = self.memory_scope(&task);
-        let prompt = format!(
-            "{prompt}\n\n{}",
-            self.memory_section(
-                &task.request,
-                project_scope.as_deref(),
-                pick.effort.as_deref()
-            )
+        let section = self.memory_section(
+            &agent,
+            &task.request,
+            project_scope.as_deref(),
+            pick.effort.as_deref(),
+            &id,
         );
+        offered += section.offered;
+        sent += section.sent;
+        let prompt = format!("{prompt}\n\n{}", section.text);
+        let estimate = {
+            let mut model = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            model.record(&agent, offered, sent);
+            model.estimator(&agent).estimate(&prompt)
+        };
+        self.event(
+            &id,
+            "context",
+            json!({
+                "offered_chars": offered,
+                "sent_chars": sent,
+                "notes": section.chosen.len(),
+                "estimated_tokens": estimate.round(),
+            }),
+        );
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(
+                id.clone(),
+                PendingRun {
+                    agent: agent.clone(),
+                    prompt: prompt.clone(),
+                    request: task.request.clone(),
+                    considered: section.considered,
+                    chosen: section.chosen,
+                },
+            );
+        }
         self.event(
             &id,
             "started",
@@ -1002,6 +1086,7 @@ impl DeskManager {
                     };
                     self.learn(&id, m, project_scope.as_deref(), &source);
                 }
+                self.train(&id, last_message.as_deref().unwrap_or_default(), &out);
                 // A task cancelled at the last moment doesn't get its changes applied.
                 if self.store.desk_task(&id).map_err(text)?.state != "running" {
                     return Ok(Next::Done);
@@ -1910,19 +1995,83 @@ impl DeskManager {
         Some(id)
     }
 
-    /// The universal memory's section for a run on `request`.
-    fn memory_section(&self, request: &str, project: Option<&str>, effort: Option<&str>) -> String {
-        let notes = self.store.recall(request, project, 12).unwrap_or_default();
-        let recalled: Vec<memory::Recalled> = notes
-            .into_iter()
+    /// The universal memory's section for a run on `request`: the notes
+    /// the token minimizer picks within the budget for `effort`.
+    fn memory_section(
+        &self,
+        agent: &str,
+        request: &str,
+        project: Option<&str>,
+        effort: Option<&str>,
+        task_id: &str,
+    ) -> MemorySection {
+        let model = self.tokens.lock().map(|m| m.clone()).unwrap_or_default();
+        let seed = task_id
+            .bytes()
+            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+        let ctx = self
+            .store
+            .memory_context(request, project, &model, agent, effort, seed)
+            .unwrap_or_default();
+        let recalled: Vec<memory::Recalled> = ctx
+            .chosen
+            .iter()
             .map(|m| memory::Recalled {
                 project: m.scope != "global",
-                kind: m.kind,
-                text: m.text,
+                kind: m.kind.clone(),
+                text: m.text.clone(),
                 pinned: m.pinned,
             })
             .collect();
-        memory::prompt_section(&recalled, memory::budget_for_effort(effort), None)
+        MemorySection {
+            // The minimizer already kept the notes within budget.
+            text: memory::prompt_section(&recalled, usize::MAX, None),
+            offered: ctx.offered_chars,
+            sent: ctx.sent_chars,
+            chosen: ctx.chosen.iter().map(|m| m.id).collect(),
+            considered: ctx.considered,
+        }
+    }
+
+    /// Learns from a finished run: how many tokens its prompt really cost
+    /// (from the usage the CLI reported) and which memory notes the agent
+    /// used (their distinctive words in its answer or file names). Saves
+    /// the model.
+    fn train(&self, id: &str, message: &str, out: &Path) {
+        let Some(run) = self.pending.lock().ok().and_then(|mut p| p.remove(id)) else {
+            return;
+        };
+        let usage = self
+            .store
+            .desk_events(id)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == "finished")
+            .and_then(|e| e.payload.get("usage").cloned());
+        let output = format!("{message}\n{}", output_names(out).join("\n"));
+        let mut model = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(input) = usage.as_ref().and_then(|u| prompt_tokens(&run.agent, u)) {
+            model
+                .estimators
+                .entry(run.agent.clone())
+                .or_default()
+                .learn(&run.prompt, input);
+        }
+        for (note, features) in &run.considered {
+            if run.chosen.contains(&note.id) {
+                let used = tokens::was_used(&note.text, &run.request, &output);
+                model
+                    .utility
+                    .learn(features, note.text.chars().count(), used);
+            }
+        }
+        let _ = self.store.save_token_model(&model);
+    }
+
+    /// What the token minimizer has done and learned.
+    pub fn token_model(&self) -> TokenModel {
+        self.tokens.lock().map(|m| m.clone()).unwrap_or_default()
     }
 
     /// Adds what a finished run asked Continuum to remember, and records it
@@ -3595,7 +3744,14 @@ mod tests {
         // In the project: both notes; elsewhere only the preference.
         let here = td
             .desk
-            .memory_section("make the menu page warmer", Some("proj_x"), None);
+            .memory_section(
+                "codex",
+                "make the menu page warmer",
+                Some("proj_x"),
+                None,
+                "t1",
+            )
+            .text;
         assert!(
             here.contains("preference: The user likes warm brown colours"),
             "{here}"
@@ -3608,7 +3764,16 @@ mod tests {
             here.contains("REMEMBER:"),
             "every prompt says how to add notes"
         );
-        let elsewhere = td.desk.memory_section("write a poem", None, Some("low"));
+        let elsewhere = td
+            .desk
+            .memory_section(
+                "codex",
+                "warm brown colours for a poem",
+                None,
+                Some("low"),
+                "t2",
+            )
+            .text;
         assert!(elsewhere.contains("warm brown"));
         assert!(
             !elsewhere.contains("menu.json"),
@@ -3625,6 +3790,59 @@ mod tests {
             .unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|m| m.seen == 2));
+    }
+
+    #[test]
+    fn the_token_minimizer_learns_from_each_finished_run() {
+        let td = test_desk(false);
+        let (_team, step) = td.team();
+        td.store
+            .remember(
+                "global",
+                "decision",
+                "Prices are shown in euros with two decimals",
+                "you",
+            )
+            .unwrap();
+        let section = td
+            .desk
+            .memory_section("codex", "show the prices", None, None, &step.id);
+        assert_eq!(section.chosen.len(), 1);
+        let prompt = format!("Do the work.\n\n{}", section.text);
+        td.desk.pending.lock().unwrap().insert(
+            step.id.clone(),
+            PendingRun {
+                agent: "codex".into(),
+                prompt,
+                request: "show the prices".into(),
+                considered: section.considered,
+                chosen: section.chosen,
+            },
+        );
+        td.store
+            .append_desk_event(
+                &step.id,
+                "finished",
+                &json!({ "usage": { "input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 300 } }),
+            )
+            .unwrap();
+        let out = td.out(&step.id, &[]);
+        td.desk.train(
+            &step.id,
+            "Prices now show in euros with two decimals.",
+            &out,
+        );
+        let model = td.desk.token_model();
+        assert_eq!(
+            model.estimator("codex").samples,
+            1,
+            "learned the prompt's real cost"
+        );
+        assert_eq!(model.utility.samples, 1);
+        assert_eq!(model.utility.positives, 1, "the note was used");
+        // Saved, so it survives a restart.
+        assert_eq!(td.store.token_model().utility.samples, 1);
+        assert!(td.desk.pending.lock().unwrap().is_empty());
     }
 
     #[test]

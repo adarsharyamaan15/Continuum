@@ -155,6 +155,10 @@ pub struct ChatStart {
     pub team: bool,
     #[serde(default)]
     pub seat_id: Option<String>,
+    /// The roles of every member of the team the project starts with
+    /// (their default skills are installed).
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Files and folders the user picked for the first message; copied
     /// into the project's `inputs/` before the agents start.
     #[serde(default)]
@@ -221,15 +225,23 @@ pub fn start_chat(
         &title,
         folder.file_name().and_then(|n| n.to_str()).unwrap_or(&slug),
     );
+    // The user's picks first, then the stack's, then every team member's
+    // role, then how each agent works best (earlier ones win the cap).
     let mut skills = start.skills.clone();
     if let Some(s) = stack {
         skills.extend(s.skills.iter().map(|s| (*s).to_owned()));
     }
-    if let Some(role) = start.role_id.as_deref() {
+    for role in start.role_id.iter().chain(start.roles.iter()) {
         skills.extend(crate::skills::role_defaults(role));
     }
-    skills.sort();
-    skills.dedup();
+    for agent in ["claude-code", "codex"] {
+        skills.extend(
+            continuum_core::skills::agent_defaults(agent)
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+    }
+    let skills = crate::skills::ordered(skills);
     let skill_files = crate::skills::files_for(&state.store, &skills);
     let start = ChatStart { request, ..start };
     tauri::async_runtime::spawn(async move {
@@ -266,7 +278,7 @@ async fn setup_and_send(
     vars: Vars,
     stack: Option<&'static Stack>,
     other: Option<String>,
-    skills: Vec<(String, String)>,
+    skills: Vec<crate::skills::SkillFile>,
     start: ChatStart,
 ) {
     let emit: Emit = {
@@ -349,7 +361,7 @@ pub async fn setup_project(
     vars: &Vars,
     stack: Option<&'static Stack>,
     other: Option<&str>,
-    skills: &[(String, String)],
+    skills: &[crate::skills::SkillFile],
     emit: Emit,
 ) -> SetupReport {
     let mut report = SetupReport::default();
@@ -737,10 +749,11 @@ mod tests {
         let root = dir.path().join("bloom-atlas");
         std::fs::create_dir(&root).unwrap();
         let vars = Vars::new("Bloom Atlas", "bloom-atlas");
-        let skills = vec![(
-            "seo".to_owned(),
-            "---\nname: seo\ndescription: d\n---\nBody\n".to_owned(),
-        )];
+        let skills = vec![crate::skills::SkillFile {
+            name: "seo".to_owned(),
+            md: "---\nname: seo\ndescription: d\n---\nBody\n".to_owned(),
+            target: continuum_core::skills::Target::Both,
+        }];
         let s = stack::find("static-site").unwrap();
         let report = setup_project(&root, &vars, Some(s), None, &skills, quiet()).await;
         assert!(!report.used_command);

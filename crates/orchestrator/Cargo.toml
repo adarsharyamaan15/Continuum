@@ -14,7 +14,6 @@ path = "src/bin/continuum-demo.rs"
 async-trait.workspace = true
 continuum-agents.workspace = true
 continuum-checkpoint.workspace = true
-continuum-context.workspace = true
 continuum-core.workspace = true
 continuum-quota.workspace = true
 continuum-storage.workspace = true

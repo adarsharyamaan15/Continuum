@@ -194,6 +194,21 @@ impl Store {
         }
     }
 
+    /// Project tasks changed at or after `since`, in every project.
+    pub fn tasks_updated_since(&self, since: Millis) -> Result<Vec<TaskRecord>> {
+        let ids: Vec<String> = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM tasks WHERE updated_at >= ?1 ORDER BY created_at, rowid",
+            )?;
+            let rows = stmt.query_map(params![since], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        ids.into_iter()
+            .map(|id| self.task(&continuum_core::TaskId::new(id)))
+            .collect()
+    }
+
     pub fn tasks_for_project(&self, project: &ProjectId) -> Result<Vec<TaskRecord>> {
         let ids: Vec<String> = {
             let conn = self.conn()?;

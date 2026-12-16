@@ -721,6 +721,32 @@ button.start { font-weight: 700; }
 .memory-actions { display: flex; gap: .3em; white-space: nowrap; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
+/* Skills: which agent a skill is for. */
+.skills-agents { align-self: flex-start; }
+.skill-for { font-style: normal; font-size: .68em; letter-spacing: .1em; margin-left: .45em; padding: .05em .35em; border-radius: .2em; border: 1px solid; }
+.skill-for.for-claude { color: #ffb27a; border-color: #ff9a4d66; }
+.skill-for.for-codex { color: #9cc8ff; border-color: #4d8fd666; }
+
+/* Memory import and the token minimizer line. */
+.memory-import { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; }
+.memory-import button { font-size: .8em; letter-spacing: .08em; }
+.memory-report { margin: 0; color: #8fe0a8; }
+.token-stats { margin: 0; }
+
+/* Remote (Telegram). */
+.remote-panel { display: flex; flex-direction: column; gap: .6em; }
+.remote-steps { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: .5em; }
+.remote-token { list-style: none; margin-left: -1.2em; display: flex; gap: .4em; }
+.remote-token input { flex: 1; min-width: 0; font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+.remote-bot .ok { color: #8fe0a8; }
+.remote-pair { border: 1px solid #ffd27a66; border-radius: .35em; padding: .6em .7em; background: #ffd27a0d; }
+.remote-pair p { margin: .2em 0; }
+.remote-code { font: 700 1.5em "SF Mono", ui-monospace, Menlo, monospace; letter-spacing: .08em; color: #ffd27a; user-select: all; }
+.remote-option { display: flex; gap: .5em; align-items: flex-start; font-size: .9em; text-align: left; }
+.remote-option input, .memory-add-row input[type="checkbox"] { width: auto; flex: none; margin: .2em 0 0; }
+.remote-help summary { cursor: pointer; color: #b9c6d8; }
+.remote-panel code { font-size: .92em; background: #ffffff10; padding: 0 .25em; border-radius: .2em; }
+
 /* Console: the stack chip. */
 .console-row button.stack-toggle.on { border-color: #8fe0a8; color: #b6f5c8; }
 

@@ -19,7 +19,7 @@ mod settings;
 mod team;
 
 pub use desk::{DeskAction, DeskEvent, DeskTask, TERMINAL_DESK_STATES};
-pub use memories::{MemoryEntry, MemoryQuery, Remembered, MAX_MEMORIES};
+pub use memories::{MemoryContext, MemoryEntry, MemoryQuery, Remembered, MAX_MEMORIES};
 pub use operations::{OperationRecord, OperationReport};
 pub use projects::{ImportFailure, MemoryRecord, NewMemory, ProjectRecord};
 pub use roles::{RoleDraft, Seat, MAX_SEATS};

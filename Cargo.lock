@@ -148,7 +148,6 @@ dependencies = [
  "async-trait",
  "continuum-agents",
  "continuum-checkpoint",
- "continuum-context",
  "continuum-core",
  "continuum-quota",
  "continuum-storage",

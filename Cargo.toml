@@ -25,7 +25,6 @@ continuum-workspace = { path = "crates/workspace-manager" }
 continuum-quota = { path = "crates/quota-engine" }
 continuum-checkpoint = { path = "crates/checkpoint-engine" }
 continuum-agents = { path = "crates/agent-adapters" }
-continuum-context = { path = "crates/context-engine" }
 continuum-supervisor = { path = "crates/process-supervisor" }
 
 async-trait = "0.1"
