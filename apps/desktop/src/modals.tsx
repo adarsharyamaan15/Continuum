@@ -5,7 +5,7 @@ import { acpApi, type AcpAgentConfig, api, errorText, type ImportPreview, type P
 function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="overlay" onClick={props.onClose}>
-      <div className={`modal ${props.wide ? "wide" : ""}`} onClick={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label={props.title} className={`modal ${props.wide ? "wide" : ""}`} onClick={(e) => e.stopPropagation()}>
         <div className="row">
           <h3>{props.title}</h3>
           <button className="link" onClick={props.onClose}>Close</button>

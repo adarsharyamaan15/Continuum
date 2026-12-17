@@ -18,6 +18,8 @@ pub struct ProjectRecord {
     pub root: PathBuf,
     pub settings: Value,
     pub created_at: Millis,
+    /// When the project was archived; `None` for an active project.
+    pub archived_at: Option<Millis>,
 }
 
 /// A memory entry to create.
@@ -126,7 +128,8 @@ impl Store {
     pub fn project(&self, id: &ProjectId) -> Result<ProjectRecord> {
         self.conn()?
             .query_row(
-                "SELECT id, name, root, settings_json, created_at FROM projects WHERE id = ?1",
+                "SELECT id, name, root, settings_json, created_at, archived_at \
+                 FROM projects WHERE id = ?1",
                 params![id.as_str()],
                 |r| {
                     Ok((
@@ -135,32 +138,98 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(id, name, root, settings, created_at)| {
+            .map(|(id, name, root, settings, created_at, archived_at)| {
                 Ok(ProjectRecord {
                     id: ProjectId::new(id),
                     name,
                     root: PathBuf::from(root),
                     settings: serde_json::from_str(&settings)?,
                     created_at,
+                    archived_at,
                 })
             })
             .unwrap_or_else(|| Err(StoreError::ProjectNotFound(id.clone())))
     }
 
+    /// Active projects, newest first. Archived ones are left out.
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
+        self.projects_where("archived_at IS NULL ORDER BY created_at DESC")
+    }
+
+    /// Archived projects, most recently archived first.
+    pub fn list_archived_projects(&self) -> Result<Vec<ProjectRecord>> {
+        self.projects_where("archived_at IS NOT NULL ORDER BY archived_at DESC, created_at DESC")
+    }
+
+    fn projects_where(&self, clause: &str) -> Result<Vec<ProjectRecord>> {
         let ids: Vec<String> = {
             let conn = self.conn()?;
-            let mut stmt = conn.prepare("SELECT id FROM projects ORDER BY created_at DESC")?;
+            let mut stmt = conn.prepare(&format!("SELECT id FROM projects WHERE {clause}"))?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         ids.into_iter()
             .map(|id| self.project(&ProjectId::new(id)))
             .collect()
+    }
+
+    /// What is still working in a project, in words, or `None` if nothing
+    /// is: an unfinished task (including paused ones and ones awaiting an
+    /// approval), or a team run that works in the project and hasn't ended.
+    pub fn project_activity(&self, id: &ProjectId) -> Result<Option<String>> {
+        let unfinished = self
+            .tasks_for_project(id)?
+            .iter()
+            .filter(|t| !t.state.is_terminal())
+            .count();
+        if unfinished > 0 {
+            return Ok(Some(match unfinished {
+                1 => "a task in this project hasn't finished".to_owned(),
+                n => format!("{n} tasks in this project haven't finished"),
+            }));
+        }
+        let teams = self
+            .team_runs()?
+            .into_iter()
+            .filter(|t| !crate::TERMINAL_TEAM_STATES.contains(&t.state.as_str()))
+            .filter(|t| {
+                t.plan
+                    .as_ref()
+                    .and_then(|p| p.get("project")?.get("id")?.as_str().map(str::to_owned))
+                    .is_some_and(|p| p == id.as_str())
+            })
+            .count();
+        Ok((teams > 0).then(|| match teams {
+            1 => "a team run in this project hasn't finished".to_owned(),
+            n => format!("{n} team runs in this project haven't finished"),
+        }))
+    }
+
+    /// Archives a project, or brings it back. Nothing is deleted: the
+    /// project's tasks, memory, checkpoints and folder are kept as they are.
+    /// Archiving is refused while [`Store::project_activity`] reports work.
+    /// Returns whether anything changed.
+    pub fn set_project_archived(&self, id: &ProjectId, archived: bool) -> Result<bool> {
+        let project = self.project(id)?;
+        if archived == project.archived_at.is_some() {
+            return Ok(false);
+        }
+        if archived {
+            if let Some(busy) = self.project_activity(id)? {
+                return Err(StoreError::ProjectBusy(busy));
+            }
+        }
+        let at = archived.then(|| self.now());
+        let changed = self.conn()?.execute(
+            "UPDATE projects SET archived_at = ?1 WHERE id = ?2",
+            params![at, id.as_str()],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn set_project_settings(&self, id: &ProjectId, settings: &Value) -> Result<()> {
@@ -444,5 +513,101 @@ mod tests {
         assert_eq!(rec.settings["agent"], "codex");
         assert!(s.project_snapshot(&p).expect("snap").is_some());
         assert_eq!(s.list_projects().expect("list").len(), 1);
+    }
+
+    fn archive_spec() -> continuum_core::TaskSpec {
+        continuum_core::TaskSpec {
+            objective: "demo".into(),
+            acceptance_criteria: vec![],
+            constraints: vec![],
+            subtasks: vec![continuum_core::Subtask {
+                id: "s1".into(),
+                title: "one".into(),
+                idempotent: false,
+            }],
+            preferred_agents: vec![],
+            models: Default::default(),
+        }
+    }
+
+    #[test]
+    fn archiving_hides_a_project_keeps_its_records_and_is_reversible() {
+        let s = Store::open_in_memory(Arc::new(ManualClock::new(7))).expect("store");
+        let p = s
+            .create_named_project(Path::new("/tmp/a"), "Shop")
+            .expect("project");
+        let other = s
+            .create_named_project(Path::new("/tmp/b"), "Other")
+            .expect("project");
+        s.add_memory(&p, "note", "Kept", "Memory survives archiving.", "user")
+            .expect("memory");
+
+        assert!(s.set_project_archived(&p, true).expect("archive"));
+        // Archiving twice changes nothing.
+        assert!(!s.set_project_archived(&p, true).expect("again"));
+        let active: Vec<_> = s
+            .list_projects()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(active, vec![other.clone()]);
+        let archived = s.list_archived_projects().expect("archived");
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, p);
+        assert_eq!(archived[0].archived_at, Some(7));
+        // Nothing was deleted: the project and its memory are still there.
+        assert_eq!(s.project(&p).expect("still there").name, "Shop");
+        assert_eq!(s.memory(&p).expect("memory").len(), 1);
+
+        assert!(s.set_project_archived(&p, false).expect("unarchive"));
+        assert_eq!(s.project(&p).expect("back").archived_at, None);
+        assert!(s.list_archived_projects().expect("none").is_empty());
+        assert_eq!(s.list_projects().expect("both").len(), 2);
+    }
+
+    #[test]
+    fn a_project_with_unfinished_work_is_not_archived() {
+        let s = Store::open_in_memory(Arc::new(ManualClock::new(1))).expect("store");
+        let p = s
+            .create_named_project(Path::new("/tmp/a"), "Shop")
+            .expect("project");
+        let task = s.create_task(&p, &archive_spec()).expect("task");
+        let err = s.set_project_archived(&p, true).expect_err("busy");
+        assert!(matches!(err, StoreError::ProjectBusy(_)), "{err}");
+        assert!(s.project(&p).expect("project").archived_at.is_none());
+
+        s.transition(
+            &task,
+            continuum_core::TaskState::Queued,
+            continuum_core::TaskState::Cancelled,
+            "test",
+        )
+        .expect("cancel");
+        assert!(s.set_project_archived(&p, true).expect("now idle"));
+    }
+
+    #[test]
+    fn a_team_run_working_in_the_project_blocks_archiving_until_it_ends() {
+        let s = Store::open_in_memory(Arc::new(ManualClock::new(1))).expect("store");
+        let p = s
+            .create_named_project(Path::new("/tmp/a"), "Shop")
+            .expect("project");
+        let elsewhere = s
+            .create_named_project(Path::new("/tmp/b"), "Other")
+            .expect("project");
+        let team = s.create_team_run("build it", None).expect("team");
+        let plan = serde_json::json!({ "project": { "id": p.as_str(), "root": "/tmp/a", "name": "Shop" } });
+        s.set_team_state(&team.id, "running", None, Some(&plan), false)
+            .expect("running");
+
+        // A run in another project doesn't block this one.
+        assert!(s.set_project_archived(&elsewhere, true).expect("other"));
+        let err = s.set_project_archived(&p, true).expect_err("busy");
+        assert!(err.to_string().contains("team run"), "{err}");
+
+        s.set_team_state(&team.id, "completed", None, None, false)
+            .expect("done");
+        assert!(s.set_project_archived(&p, true).expect("now idle"));
     }
 }

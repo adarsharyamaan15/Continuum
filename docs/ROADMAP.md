@@ -5,7 +5,7 @@ Continuum is an early alpha. Implemented features do not imply verification acro
 ## Implemented
 
 - Task lifecycle, append-only history, fenced leases, quota provenance, checkpoints, and automated handoff/recovery scenarios.
-- Codex app-server adapter with recorded live runs; experimental Claude Code adapter with execution currently blocked.
+- Codex has recorded live runs. Experimental Claude Code project execution routes approvals through Continuum. Local tests exercised approval and denial, but shutdown verification failed under restricted process enumeration. Switching to weaker permissions requires project opt-in. See [provider evidence](PROVIDER_INTEGRATIONS.md).
 - Desktop projects, conversation, memory search, export import, guided handoff, agent selection, and approval prompts.
 - Process supervision, verified termination, quiescence checks, quarantine, and restart cleanup on Unix.
 - Provider capability and billing checks, project security requirements, and prevention of weaker handoffs by default.
@@ -13,7 +13,7 @@ Continuum is an early alpha. Implemented features do not imply verification acro
 
 ## Provider readiness
 
-- Reconcile Claude's integration block with current provider terms before enabling execution; verify stream events, permissions, and live cross-provider handoff.
+- Verify Claude shutdown, live cross-provider handoff and real usage-limit recovery.
 - Add CLI version compatibility checks and clearer update guidance.
 - Verify real Codex usage-limit failures, partial writes after mid-turn interruption, and restart recovery with real Codex (cancellation of a running command is verified).
 - Route Claude approval requests through Continuum where supported.

@@ -40,6 +40,8 @@ fn main() {
             agents::acp_agents,
             agents::save_acp_agents,
             commands::list_projects,
+            commands::list_archived_projects,
+            commands::set_project_archived,
             commands::create_project,
             chat::app_settings,
             chat::set_projects_root,

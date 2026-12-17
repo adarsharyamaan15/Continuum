@@ -45,6 +45,9 @@ pub enum StoreError {
     TaskNotFound(TaskId),
     #[error("project {0} not found")]
     ProjectNotFound(ProjectId),
+    /// A project can't be archived while work in it is unfinished.
+    #[error("{0}")]
+    ProjectBusy(String),
     #[error("illegal state transition {from} -> {to}")]
     InvalidTransition { from: TaskState, to: TaskState },
     #[error("state conflict on task {task}: expected {expected}, found {found}")]

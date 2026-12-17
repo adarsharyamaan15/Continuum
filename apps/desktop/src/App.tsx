@@ -15,6 +15,7 @@ import {
   type ProjectDetail,
 } from "./api";
 import { agentLabel, describe, type FeedItem } from "./feed";
+import { stillOpen } from "./archive";
 import { DeskScreen } from "./desk";
 import { AgentsModal, HandoffModal, ImportModal, NewProjectModal, SyncModal } from "./modals";
 import { ChangesReview, Checkpoints, SetupLog } from "./workbench";
@@ -170,7 +171,13 @@ export default function App() {
       setSelected(project.id);
     },
     onNewChat: () => setSelected(null),
-    onProjectsChanged: () => void refreshProjects().catch((e) => setError(errorText(e))),
+    // A project that was archived (or is gone) is closed.
+    onProjectsChanged: () =>
+      void refreshProjects()
+        .then((list) => {
+          if (stillOpen(selectedRef.current, list) !== selectedRef.current) setSelected(null);
+        })
+        .catch((e) => setError(errorText(e))),
     onConnectedAgents: () => setModal("agents" as const),
     appError: error,
     onDismissAppError: () => setError(null),
@@ -315,6 +322,12 @@ function ProjectStage(props: {
         tools,
         busy,
         canStop: !!activeTask,
+        // The agents' messages, for READ ALOUD (ids stay stable as events append).
+        replies: props.detail.events.flatMap((ev, i) =>
+          ev.type === "agent" && ev.event.type === "message"
+            ? [{ id: `${ev.task_id}:${i}`, text: String(ev.event.text ?? "") }]
+            : [],
+        ),
         onSend: async (text, agent, roleId, seatId) => {
           await api.sendMessage(project.id, text, agent, roleId, seatId);
           await props.onChanged();

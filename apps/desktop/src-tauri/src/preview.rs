@@ -279,32 +279,46 @@ async fn stop(p: Preview) {
     }
 }
 
+/// Longest the app waits, while quitting, for preview servers to stop.
+const EXIT_STOP_LIMIT: Duration = Duration::from_secs(3);
+
 /// Stops every preview (when the app quits).
+///
+/// Each dev server gets the same verified ladder as the Stop button
+/// (SIGINT, SIGTERM, then SIGKILL to its group and the descendants found),
+/// all in parallel. The quick ladder ends within about a second; the outer
+/// limit keeps quitting bounded. Anything still alive after that is killed
+/// when its supervisor is dropped.
 pub fn stop_all() {
     let all: Vec<Preview> = previews()
         .lock()
         .map(|mut m| m.drain().map(|(_, p)| p).collect())
         .unwrap_or_default();
+    let mut procs = Vec::new();
     for p in all {
         match p.running {
-            Running::Process(proc) => {
-                let pgid = proc.identity().pgid;
-                // The group gets SIGTERM now; the app is exiting, so there's
-                // no time for the full escalation ladder.
-                #[cfg(unix)]
-                terminate_group(pgid);
-                drop(proc);
-            }
+            Running::Process(proc) => procs.push(proc),
             Running::Server(handle) => handle.abort(),
         }
     }
-}
-
-#[cfg(unix)]
-fn terminate_group(pgid: i32) {
-    let _ = std::process::Command::new("/bin/kill")
-        .args(["-TERM", &format!("-{pgid}")])
-        .status();
+    if procs.is_empty() {
+        return;
+    }
+    tauri::async_runtime::block_on(async move {
+        // Dropping a JoinSet aborts unfinished tasks instead of detaching them.
+        let mut stops = tokio::task::JoinSet::new();
+        for mut proc in procs {
+            stops.spawn(async move {
+                let _ = proc
+                    .terminate(continuum_supervisor::TerminationPolicy::quick())
+                    .await;
+            });
+        }
+        let _ = tokio::time::timeout(EXIT_STOP_LIMIT, async {
+            while stops.join_next().await.is_some() {}
+        })
+        .await;
+    });
 }
 
 fn open_window(app: &AppHandle, url: &str, name: &str) -> CmdResult<()> {

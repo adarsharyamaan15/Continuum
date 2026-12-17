@@ -20,8 +20,8 @@ This summary records hardening work from 2026-12-09. It is not a certification o
 - Process groups are not an OS security boundary. A silent descendant that escapes before observation can evade detection.
 - Fenced leases constrain in-process writers; external providers write directly to the workspace. Per-execution worktrees remain planned.
 - Subscription sign-in and environment filtering cannot guarantee zero extra charges. Unknown credit telemetry remains unknown.
-- Claude execution is blocked pending integration review. Its stream parser and permission behavior remain unverified end to end, and its approvals are not routed through Continuum.
-- Desktop requests contain one subtask and are marked idempotent. There is no operation ledger preventing repeated external side effects.
+- Codex has recorded live runs. Experimental Claude Code project execution routes approvals through Continuum. Local tests exercised approval and denial, but shutdown verification failed under restricted process enumeration. Switching to weaker permissions requires project opt-in. See [provider evidence](PROVIDER_INTEGRATIONS.md).
+- The [operation ledger](adr/0007-operation-ledger.md) tracks observed operations and gates recovery after interruption. Unobserved effects can still repeat.
 - Snapshot coverage skips files over 5 MiB and excluded directories and is capped at 50,000 files; skipped-file reporting remains planned.
 - Real-export import validation, frontend automated tests, retention controls, and Windows execution supervision remain incomplete.
 

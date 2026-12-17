@@ -112,6 +112,10 @@ export interface ImportPreview {
 export const api = {
   agentsStatus: () => invoke<AgentStatus[]>("agents_status"),
   listProjects: () => invoke<Project[]>("list_projects"),
+  listArchivedProjects: () => invoke<Project[]>("list_archived_projects"),
+  /** Archives a project (hides it; nothing is deleted) or restores it. */
+  setProjectArchived: (projectId: string, archived: boolean) =>
+    invoke<void>("set_project_archived", { projectId, archived }),
   createProject: (name: string, root: string) => invoke<Project>("create_project", { name, root }),
   setProjectHandoffs: (projectId: string, enabled: boolean) =>
     invoke<void>("set_project_handoffs", { projectId, enabled }),

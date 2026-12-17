@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into Continuum's Info.plist by Tauri (also embedded in dev builds).
+     Voice mode (TALK) uses macOS speech recognition through WebKit, which
+     needs both descriptions; without them macOS refuses or ends the app. -->
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Continuum listens only while you press TALK, to turn your voice into a request.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Continuum uses macOS speech recognition to turn what you say after pressing TALK into text. Nothing is recorded or kept.</string>
+</dict>
+</plist>

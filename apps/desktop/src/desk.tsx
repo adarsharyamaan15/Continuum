@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { projectList } from "./archive";
+import * as voice from "./voice";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  api,
   cc,
   chat,
   desk,
@@ -101,6 +104,8 @@ export interface ProjectMode {
   tools: React.ReactNode;
   busy: boolean;
   canStop: boolean;
+  /** The agents' replies in this project, oldest first, for READ ALOUD. */
+  replies?: { id: string; text: string }[];
   onSend: (text: string, agent: string, roleId: string | null, seatId: string | null) => Promise<void>;
   onStop: () => void;
   onClose: () => void;
@@ -137,6 +142,34 @@ export function DeskScreen(props: {
   const seatRole = center?.roles.find((r) => r.id === seat?.role_id);
   const selected = seat?.agent ?? "codex";
   const [request, setRequest] = useState("");
+  // Voice mode: TALK dictates into the request box; READ ALOUD speaks the
+  // agents' replies. Both use macOS's own speech features (see voice.ts).
+  const [listening, setListening] = useState(false);
+  const stopListening = useRef<(() => void) | null>(null);
+  const [readAloud, setReadAloud] = useState(voice.readAloudSaved);
+  const toggleTalk = () => {
+    if (listening) {
+      stopListening.current?.();
+      return;
+    }
+    const before = request.trim();
+    setListening(true);
+    stopListening.current = voice.listen({
+      onText: (heard) => setRequest(before ? `${before} ${heard}` : heard),
+      onError: (message) => setError(message),
+      onEnd: () => {
+        setListening(false);
+        stopListening.current = null;
+      },
+    });
+  };
+  useEffect(() => () => stopListening.current?.(), []);
+  const toggleReadAloud = () => {
+    const on = !readAloud;
+    setReadAloud(on);
+    voice.saveReadAloud(on);
+    if (!on) voice.stopSpeaking();
+  };
   const [pending, setPending] = useState<PendingGrant | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -341,6 +374,54 @@ export function DeskScreen(props: {
   };
 
   const tasks = state?.tasks ?? [];
+  // READ ALOUD: each reply is read once, when it arrives. Replies already
+  // there when a source (the screens, or a project) is first seen are only
+  // marked as read, so opening a project doesn't read its history.
+  const heard = useRef(new Set<string>());
+  const primed = useRef(new Set<string>());
+  const projectReplies = props.project?.replies;
+  const projectKey = props.project?.id;
+  useEffect(() => {
+    if (!state) return;
+    const sources: [string, { id: string; text: string }[]][] = [
+      ["screens", state.tasks.flatMap((t) =>
+        t.state === "completed" && t.result ? [{ id: `desk:${t.id}`, text: t.result }] : [])],
+    ];
+    if (projectKey && projectReplies) sources.push([`project:${projectKey}`, projectReplies]);
+    for (const [key, replies] of sources) {
+      const fresh = voice.unread(heard.current, replies);
+      if (!primed.current.has(key)) {
+        primed.current.add(key);
+        continue;
+      }
+      if (readAloud) fresh.forEach(voice.speak);
+    }
+  }, [state, projectKey, projectReplies, readAloud]);
+  // The PROJECTS drawer can show the archive instead of active projects.
+  const [showArchived, setShowArchived] = useState(false);
+  const [archivedProjects, setArchivedProjects] = useState<Project[]>([]);
+  const loadArchived = useCallback(async () => {
+    try {
+      setArchivedProjects(await api.listArchivedProjects());
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
+  useEffect(() => {
+    if (showArchived) void loadArchived();
+  }, [showArchived, loadArchived]);
+  const visibleProjects = projectList(props.projects, archivedProjects, showArchived);
+  // Archiving is refused while work in the project is unfinished; the
+  // reason is shown as an error.
+  const moveProject = (p: Project) =>
+    run(
+      () => api.setProjectArchived(p.id, !showArchived),
+      () => {
+        setNotice(showArchived ? `Restored ${p.name}.` : `Archived ${p.name}. Its folder and history are kept.`);
+        props.onProjectsChanged?.();
+        void loadArchived();
+      },
+    );
   const [drawer, setDrawer] = useState<"projects" | "access" | "skills" | "memory" | "remote" | null>(null);
   // A new chat's choices: its stack, extra skills and the files it starts with.
   const [stackPick, setStackPick] = useState<StackPick | null>(null);
@@ -740,6 +821,24 @@ export function DeskScreen(props: {
               _
             </span>
           </div>
+          <div className="voice-controls" title="Voice uses your Mac's own speech recognition and voices: free, no API key. Apple may process speech on its servers unless on-device dictation is on.">
+            <button
+              className={`voice-talk ${listening ? "on" : ""}`}
+              aria-pressed={listening}
+              onClick={toggleTalk}
+              title={listening ? "Stop listening" : "Speak your request instead of typing it"}
+            >
+              {listening ? "● LISTENING" : "🎙 TALK"}
+            </button>
+            <button
+              className={`voice-read ${readAloud ? "on" : ""}`}
+              aria-pressed={readAloud}
+              onClick={toggleReadAloud}
+              title="Read the agents' replies aloud as they arrive"
+            >
+              {readAloud ? "🔊 READ ALOUD" : "🔈 READ ALOUD"}
+            </button>
+          </div>
           {hint && (hint.suggest === "seat" || hint.suggest === "team") && (
             <div className="route-hint" title={hint.reason}>
               ⇄ {hint.suggest === "seat" ? `BETTER ON ${hint.to_title.toUpperCase()}` : "LOOKS LIKE TEAM WORK"}
@@ -871,8 +970,14 @@ export function DeskScreen(props: {
               </button>
             </div>
             <div className="drawer-list">
-              {props.projects.length === 0 && <p className="tiny muted">No projects yet. Your first chat creates one.</p>}
-              {props.projects.map((p) => (
+              <button aria-pressed={showArchived} onClick={() => setShowArchived(!showArchived)}>
+                {showArchived ? "BACK TO PROJECTS" : "VIEW ARCHIVE"}
+              </button>
+              <p className="tiny muted">Archiving hides a project. Its folder, history and memory are kept, and RESTORE brings it back.</p>
+              {visibleProjects.length === 0 && <p className="tiny muted">
+                {showArchived ? "Archive is empty." : "No active projects."}
+              </p>}
+              {visibleProjects.map((p) => (
                 <div key={p.id} className="drawer-item project-entry">
                   <button className="project-open" onClick={() => props.onOpenProject(p.id)}>
                     <span className="project-name">
@@ -883,6 +988,10 @@ export function DeskScreen(props: {
                       {p.stack ? `${p.stack.replace(/-/g, " ")} · ` : ""}
                       {p.root}
                     </span>
+                  </button>
+                  <button className="link tiny" onClick={() => void moveProject(p)}
+                    aria-label={`${showArchived ? "Restore" : "Archive"} ${p.name}`}>
+                    {showArchived ? "RESTORE" : "ARCHIVE"}
                   </button>
                   <button className="link tiny" title="Show in Finder" onClick={() => void chat.reveal(p.id)}>
                     REVEAL

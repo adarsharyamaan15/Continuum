@@ -1004,3 +1004,36 @@ button.start { font-weight: 700; }
 .scene-office.has-reception .console { border: 1.1em solid transparent; border-image: var(--office-reception) 64 fill / 1.1em stretch; background: none; border-radius: 0; box-shadow: 0 .4em 0 #00000040; padding: .35em .5em; }
 .scene-office.has-nameplate .office-plate { border: .35em solid transparent; border-image: var(--office-plate) 24 fill / .35em stretch; background: none; padding: 0 .1em; }
 .scene-office.has-nameplate .office-plate.chosen { filter: drop-shadow(0 0 .2em #ffd27a); }
+/* The console's buttons are wooden keys (ui/button.png); START and other
+   primary actions are the amber key (ui/button-primary.png). Both are
+   24x12 art with a 3-art-pixel border, drawn at 8x (24 source px). */
+.scene-office.has-key .console-row button:not(.primary):not(.danger) {
+  border: .32em solid transparent; border-image: var(--office-key) 24 fill / .32em stretch;
+  background: none; border-radius: 0; box-shadow: 0 .15em 0 #00000055; color: #fff4dc; }
+.scene-office.has-key-primary .console-row button.primary, .scene-office.has-key-primary .drawer-actions button.primary {
+  border: .32em solid transparent; border-image: var(--office-key-primary) 24 fill / .32em stretch;
+  background: none; border-radius: 0; box-shadow: 0 .15em 0 #00000055; color: #2a1d16; }
+.scene-office .console-row button:disabled { opacity: .55; filter: saturate(.6); }
+/* Everything in the console row stays inside the reception desk: tighter
+   keys, START pinned to the right, and the other keys shrink (clipping
+   their label) before START could be pushed out. */
+.scene-office .console-row { gap: .4em; min-width: 0; }
+.scene-office .console-row > button { padding: .4em .6em; letter-spacing: .08em; }
+.scene-office .console-row > button:not(.start):not(.danger) { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.scene-office .console-row > button.start, .scene-office .console-row > button.danger { margin-left: auto; flex: none; }
+
+/* Voice mode: TALK and READ ALOUD sit at the console's top right. */
+.console { position: relative; }
+/* Room for the two voice buttons (about 14.7em of the label's font), so a
+   long "ASK … IN PROJECT" label ends in "…" before reaching them. */
+.console .composer-label { padding-right: 15.5em; }
+.voice-controls { position: absolute; top: .45em; right: .6em; display: flex; gap: .35em; font-size: .62em; z-index: 1; }
+.voice-controls button { padding: .25em .55em; letter-spacing: .08em; white-space: nowrap; color: #f0e6ff; background: #1d1430d9;
+  border: .12em solid #4b3470; border-radius: .2em; }
+.voice-controls button.on { color: #1a1714; background: var(--accent); border-color: #f3e9c6; }
+.voice-controls button.voice-talk.on { background: #ff7a59; border-color: #ffd0c2; animation: office-pulse 1.2s ease-in-out infinite; }
+.scene-office.has-key .voice-controls button { border: .25em solid transparent; border-image: var(--office-key) 24 fill / .25em stretch;
+  background: none; border-radius: 0; color: #fff4dc; }
+.scene-office.has-key-primary .voice-controls button.on { border-image: var(--office-key-primary) 24 fill / .25em stretch; color: #2a1d16; }
+@media (prefers-reduced-motion: reduce) { .voice-controls button.voice-talk.on { animation: none; } }
+

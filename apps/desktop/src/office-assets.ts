@@ -138,6 +138,8 @@ export function officeSlots(): string[] {
     ...Object.values(PROPS).map((p) => p.file),
     "ui/wall-screen.png",
     "ui/reception.png",
+    "ui/button.png",
+    "ui/button-primary.png",
   ];
 }
 
@@ -149,6 +151,8 @@ export function officeSkin(): { vars: Record<string, string>; classes: string[] 
     ["has-wall-screen", "--office-screen", "ui/wall-screen.png"],
     ["has-reception", "--office-reception", "ui/reception.png"],
     ["has-nameplate", "--office-plate", "ui/nameplate.png"],
+    ["has-key", "--office-key", "ui/button.png"],
+    ["has-key-primary", "--office-key-primary", "ui/button-primary.png"],
   ] as const) {
     const url = officeAsset(file);
     if (url) {

@@ -76,3 +76,9 @@ Added a capability matrix, runtime authentication and billing assurance, project
 - **Live Codex:** a successful command, a cancelled command and a real app crash with restart were all run. Surviving-process reaping was not exercised.
 - **Desktop:** the crash, restart, retry and review flow was exercised in a debug build against a backed-up copy of the app database, which was restored afterwards. No frontend test runner exists.
 
+
+## 2026-12-11 through 2026-12-17
+
+The desktop orchestrator now suggests agents and coordinates dependent team steps. Chats create projects, and the office scene presents seats with skills and roles. Project restore points and preview controls support reviewing changes. Memory import and context selection help manage token use. Telegram provides paired remote control.
+
+See [projects](adr/0009-every-chat-is-a-project.md), [restore and preview](adr/0010-restore-points-and-preview.md), [memory](adr/0011-memory-models-and-token-minimizer.md) and [Telegram](adr/0012-telegram-remote-control.md). Live cross-provider recovery and Telegram verification remain open.

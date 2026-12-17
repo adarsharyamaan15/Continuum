@@ -340,6 +340,11 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
     END;
     "#,
+    // v11: archived projects. Archiving only hides a project; its history,
+    // memory and folder are kept, and unarchiving brings it back as it was.
+    r#"
+    ALTER TABLE projects ADD COLUMN archived_at INTEGER;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

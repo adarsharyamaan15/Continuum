@@ -298,6 +298,50 @@ pub fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> 
         .collect())
 }
 
+/// Archived projects, most recently archived first.
+#[tauri::command]
+pub fn list_archived_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
+    Ok(state
+        .store
+        .list_archived_projects()
+        .map_err(text)?
+        .iter()
+        .map(project_view)
+        .collect())
+}
+
+/// Archives a project, or restores it. Archiving only hides the project:
+/// its folder, history, memory and restore points stay as they are. It is
+/// refused while a task or team run in the project hasn't finished, and the
+/// project's preview, if one is running, is stopped.
+#[tauri::command]
+pub async fn set_project_archived(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    archived: bool,
+) -> CmdResult<()> {
+    let id = ProjectId::new(&project_id);
+    match state.store.set_project_archived(&id, archived) {
+        Ok(_) => {}
+        Err(continuum_storage::StoreError::ProjectBusy(why)) => {
+            return Err(format!(
+                "This project can't be archived yet: {why}. Stop it or let it finish first."
+            ))
+        }
+        Err(continuum_storage::StoreError::ProjectNotFound(_)) => {
+            return Err("That project no longer exists.".into())
+        }
+        Err(e) => return Err(text(e)),
+    }
+    // Only this project's own preview: the Preview window is shared, and
+    // another project's preview may be showing in it.
+    if archived && crate::preview::current_url(&project_id).is_some() {
+        crate::preview::preview_stop(app, project_id).await?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn create_project(
     state: State<'_, AppState>,

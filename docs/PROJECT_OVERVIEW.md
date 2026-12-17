@@ -6,7 +6,7 @@ Continuum is an early-alpha, local-first desktop workspace for coding-agent cont
 
 - A Tauri 2 and React desktop app provides projects, conversations, agent selection, approvals, memory, conversation import, and guided handoff.
 - Nine Rust crates implement the domain model, persistence, workspace management, quota assessment, checkpoints, context, process supervision, provider adapters, and orchestration.
-- Codex has recorded live integration runs with CLI `0.175.0`. Claude Code has an experimental adapter, but execution is blocked pending integration-policy review and end-to-end verification. Cursor is not implemented.
+- Codex has recorded live runs. Experimental Claude Code project execution routes approvals through Continuum. Local tests exercised approval and denial, but shutdown verification failed under restricted process enumeration. Switching to weaker permissions requires project opt-in. See [provider evidence](PROVIDER_INTEGRATIONS.md).
 - Provider eligibility combines declared capabilities, runtime billing assurance, and project security requirements. Subscription sign-in does not guarantee zero additional charges.
 - Process termination and workspace quiescence are checked before ownership transfers. Uncertain execution safety pauses the task and quarantines the workspace.
 
